@@ -9,3 +9,4 @@ broadcast/**/dry-run/
 # Secrets — keys are supplied via environment variables, never committed
 .env
 *.key
+lcov.info
