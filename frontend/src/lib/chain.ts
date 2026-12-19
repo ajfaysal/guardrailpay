@@ -38,10 +38,47 @@ export const REPO_URL = 'https://github.com/ajfaysal/guardrailpay';
 
 export const DECIMALS = 6;
 
-export function fmt(amount: bigint | undefined, maxFrac = 2): string {
+/** USDG amount with a stable 2-decimal display (en-US forced — locale-proof). */
+export function fmt(amount: bigint | undefined): string {
   if (amount === undefined) return '—';
   const n = Number(formatUnits(amount, DECIMALS));
-  return n.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: maxFrac });
+  return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+/** Integer with en-US grouping (block numbers etc.) — never locale-dependent. */
+export function fmtInt(n: bigint | number | undefined): string {
+  if (n === undefined) return '—';
+  return Number(n).toLocaleString('en-US', { maximumFractionDigits: 0 });
+}
+
+/** ETH amount, 4 decimals, en-US. */
+export function fmtEth(wei: bigint | undefined): string {
+  if (wei === undefined) return '—';
+  const n = Number(formatUnits(wei, 18));
+  return n.toLocaleString('en-US', { minimumFractionDigits: 4, maximumFractionDigits: 4 });
+}
+
+/** Unix-seconds timestamp → en-US date+time (locale-proof). */
+export function fmtDateTime(unixSeconds: bigint | number): string {
+  return new Date(Number(unixSeconds) * 1000).toLocaleString('en-US', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+export function fmtDate(unixSeconds: bigint | number): string {
+  return new Date(Number(unixSeconds) * 1000).toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+export function nowTime(): string {
+  return new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' });
 }
 
 export function parseUsdg(v: string): bigint {
@@ -236,3 +273,216 @@ export const PROOF_TXS = [
     ok: true,
   },
 ] as const;
+
+/* ---------------- wallet: EIP-6963 discovery + chain management ---------------- */
+
+export interface Eip1193Provider {
+  request: (args: { method: string; params?: unknown }) => Promise<unknown>;
+  on?: (event: string, handler: (...args: never[]) => void) => void;
+  removeListener?: (event: string, handler: (...args: never[]) => void) => void;
+}
+
+export interface DiscoveredWallet {
+  uuid: string;
+  name: string;
+  icon: string;
+  rdns: string;
+  provider: Eip1193Provider;
+}
+
+export const CHAIN_ID_HEX = '0xb626'; // 46630
+
+export const ADD_CHAIN_PARAMS = {
+  chainId: CHAIN_ID_HEX,
+  chainName: 'Robinhood Chain Testnet',
+  nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+  rpcUrls: ['https://rpc.testnet.chain.robinhood.com'],
+  blockExplorerUrls: ['https://explorer.testnet.chain.robinhood.com'],
+} as const;
+
+export const DAPP_URL = 'https://ajfaysal.github.io/guardrailpay/';
+export const METAMASK_DEEP_LINK = 'https://metamask.app.link/dapp/ajfaysal.github.io/guardrailpay/';
+export const COINBASE_DEEP_LINK =
+  'https://go.cb-w.com/dapp?cb_url=https%3A%2F%2Fajfaysal.github.io%2Fguardrailpay%2F';
+
+function errorCode(err: unknown): number | undefined {
+  const e = err as { code?: number; cause?: { code?: number }; data?: { code?: number } };
+  return e?.code ?? e?.cause?.code ?? e?.data?.code;
+}
+
+function errorMessage(err: unknown): string {
+  const e = err as { message?: string; cause?: { message?: string } };
+  return `${e?.message ?? ''} ${e?.cause?.message ?? ''}`;
+}
+
+/** True when a switch failure means "chain not added yet" (4902 or nested -32603 variants). */
+export function isUnrecognizedChainError(err: unknown): boolean {
+  const code = errorCode(err);
+  if (code === 4902) return true;
+  const msg = errorMessage(err).toLowerCase();
+  if (code === -32603 && /unrecognized|not.*added|unknown chain|4902/.test(msg)) return true;
+  return /unrecognized chain|chain.*not.*added|add.*chain.*first|4902/.test(msg);
+}
+
+export function isUserRejection(err: unknown): boolean {
+  return errorCode(err) === 4001 || /user rejected|user denied|rejected the request/i.test(errorMessage(err));
+}
+
+/**
+ * Switch the wallet to Robinhood Chain Testnet, auto-adding it when the wallet
+ * does not know the chain yet. Throws a user-readable Error on failure.
+ */
+export async function ensureRobinhoodChain(provider: Eip1193Provider): Promise<void> {
+  const current = (await provider.request({ method: 'eth_chainId' })) as string;
+  if (current?.toLowerCase() === CHAIN_ID_HEX) return;
+  try {
+    await provider.request({
+      method: 'wallet_switchEthereumChain',
+      params: [{ chainId: CHAIN_ID_HEX }],
+    });
+    return;
+  } catch (err) {
+    if (isUserRejection(err)) {
+      throw new Error('Network switch was rejected in your wallet. Approve the switch to Robinhood Chain Testnet (46630) to continue.');
+    }
+    if (!isUnrecognizedChainError(err)) {
+      throw new Error('Could not switch networks automatically. Add Robinhood Chain Testnet (46630) in your wallet, then reconnect.');
+    }
+  }
+  // Chain unknown to the wallet: add it, then switch.
+  try {
+    await provider.request({ method: 'wallet_addEthereumChain', params: [ADD_CHAIN_PARAMS] });
+  } catch (err) {
+    if (isUserRejection(err)) {
+      throw new Error('Adding Robinhood Chain Testnet was rejected in your wallet. Approve it to continue.');
+    }
+    throw new Error('Your wallet could not add Robinhood Chain Testnet automatically. Add chain 46630 manually, then reconnect.');
+  }
+  await provider.request({
+    method: 'wallet_switchEthereumChain',
+    params: [{ chainId: CHAIN_ID_HEX }],
+  });
+}
+
+/* ---------------- wallet-free live RPC simulation ---------------- */
+
+export interface RailCheck {
+  label: string;
+  pass: boolean;
+  detail: string;
+}
+
+export interface SimulationResult {
+  ok: boolean;
+  violation: number;
+  violationName: string;
+  errorName: string;
+  copy: string;
+  raw: boolean;
+  rails: RailCheck[];
+  checkedAtBlock: bigint;
+}
+
+/**
+ * Live read-only simulation of an agent payment against Chain 46630:
+ * checkPolicy for the violation code, eth_call for the true revert payload,
+ * plus a per-rail checklist from live reads. Never broadcasts.
+ */
+export async function simulatePayment(
+  owner: Address,
+  agent: Address,
+  target: Address,
+  amount: bigint,
+): Promise<SimulationResult> {
+  const { encodeFunctionData } = await import('viem');
+  const [check, paused, pol, remaining, allowedTarget, balance, block] = await Promise.all([
+    publicClient.readContract({
+      address: VAULT,
+      abi: vaultAbi,
+      functionName: 'checkPolicy',
+      args: [owner, agent, target, amount],
+    }) as Promise<readonly [boolean, number]>,
+    publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'paused', args: [owner] }) as Promise<boolean>,
+    publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'policies', args: [owner, agent] }) as Promise<
+      readonly [bigint, bigint, bigint, bigint, bigint, bigint, boolean]
+    >,
+    publicClient.readContract({
+      address: VAULT,
+      abi: vaultAbi,
+      functionName: 'remainingDailyAllowance',
+      args: [owner, agent],
+    }) as Promise<bigint>,
+    publicClient.readContract({
+      address: VAULT,
+      abi: vaultAbi,
+      functionName: 'isTargetAllowed',
+      args: [owner, agent, target],
+    }) as Promise<boolean>,
+    publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'balances', args: [owner] }) as Promise<bigint>,
+    publicClient.getBlockNumber(),
+  ]);
+
+  const [ok, violationRaw] = check;
+  const violation = Number(violationRaw);
+  const maxPerTx = pol[0];
+  const dailyCap = pol[1];
+  const expiry = pol[5];
+  const active = pol[6];
+  const nowSec = BigInt(Math.floor(Date.now() / 1000));
+
+  // eth_call the real payment to capture the exact revert payload.
+  let decoded: DecodedError = { name: 'None', copy: 'Policy check passed — this payment is allowed.', raw: false };
+  let callOk = false;
+  try {
+    const data = encodeFunctionData({ abi: vaultAbi, functionName: 'agentPay', args: [owner, target, amount] });
+    await publicClient.call({ account: agent, to: VAULT, data });
+    callOk = true;
+  } catch (e) {
+    decoded = decodeRevert(e);
+  }
+
+  const rails: RailCheck[] = [
+    {
+      label: 'Kill-switch',
+      pass: !paused,
+      detail: paused ? 'Vault is frozen by the owner' : 'Vault is not frozen',
+    },
+    {
+      label: 'Agent session',
+      pass: active && expiry > nowSec,
+      detail: !active ? 'No active policy for this agent' : expiry > nowSec ? `Active until ${fmtDate(expiry)}` : 'Session expired',
+    },
+    {
+      label: 'Per-transaction cap',
+      pass: amount <= maxPerTx,
+      detail: `$${fmt(amount)} vs $${fmt(maxPerTx)} cap`,
+    },
+    {
+      label: 'Merchant allowlist',
+      pass: allowedTarget,
+      detail: allowedTarget ? 'Recipient is allowlisted' : 'Recipient is NOT allowlisted',
+    },
+    {
+      label: 'Rolling 24h allowance',
+      pass: amount <= remaining,
+      detail: `$${fmt(remaining)} of $${fmt(dailyCap)} left`,
+    },
+    {
+      label: 'Vault balance',
+      pass: balance >= amount,
+      detail: `Vault holds $${fmt(balance)}`,
+    },
+  ];
+
+  const finalOk = ok && callOk;
+  return {
+    ok: finalOk,
+    violation,
+    violationName: VIOLATIONS[violation] ?? 'Unknown',
+    errorName: finalOk ? 'None' : decoded.name,
+    copy: finalOk ? 'Allowed — every guardrail passes. Connect a wallet to broadcast this payment.' : decoded.copy,
+    raw: decoded.raw,
+    rails,
+    checkedAtBlock: block,
+  };
+}

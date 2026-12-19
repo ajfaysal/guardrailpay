@@ -114,7 +114,8 @@ is reentrancy-guarded.
 ### Rolling velocity cap (token bucket)
 
 The daily cap is a token bucket, not a fixed window: capacity `dailyCap`,
-refill `dailyCap / 86400` per second, computed with 512-bit `mulDiv` and
+refill `dailyCap / 86400` per second, computed with a local overflow-safe
+decomposition (`whole * elapsed + floor(rem * elapsed / 86400)`) and
 floored (rounding favours the vault). Spend over any interval of length T
 is bounded by `dailyCap + dailyCap * T / 86400`, so there is no window
 boundary to straddle — the classic "spend the full cap at 23:59 and again
@@ -317,8 +318,9 @@ committed.
   and outstanding signed intents die with the revocation.
 - EIP-712 domain separation binds signatures to this contract and chain;
   per-agent nonces prevent replay; deadlines bound intent lifetime.
-- All arithmetic is checked (Solidity 0.8.33); bucket refill uses 512-bit
-  `mulDiv` and floors; timestamp casts are range-checked and revert on
+- All arithmetic is checked (Solidity 0.8.33); bucket refill uses the local
+  overflow-safe decomposition (`whole * elapsed + floor(rem * elapsed / 86400)`)
+  and floors; timestamp casts are range-checked and revert on
   overflow instead of truncating.
 - The token address is immutable: production deployment points the vault
   at the real USDG contract; `MockUSDG` exists only for testnet demos.
@@ -329,7 +331,7 @@ committed.
 contracts/   AgentPolicyVault.sol, MockUSDG.sol
 test/        Foundry unit, fuzz, and invariant tests
 script/      Deploy.s.sol, Proof.s.sol, proof.sh
-frontend/    Demo dashboard (starts after contract audit)
+frontend/    Live demo dashboard — https://ajfaysal.github.io/guardrailpay/
 ```
 
 ## License
