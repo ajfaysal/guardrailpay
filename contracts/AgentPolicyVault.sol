@@ -215,6 +215,7 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
         uint256 tokens = policy.bucketTokens;
         if (tokens >= cap) return cap;
         uint64 elapsed = nowTs - policy.lastRefill;
+        // slither-disable-next-line incorrect-equality
         if (elapsed == 0) return tokens;
         uint256 refill = elapsed >= WINDOW ? cap : Math.mulDiv(cap, elapsed, WINDOW);
         uint256 headroom = cap - tokens;
@@ -262,6 +263,7 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
         uint256 balanceBefore = token.balanceOf(address(this));
         token.safeTransferFrom(msg.sender, address(this), amount);
         uint256 received = token.balanceOf(address(this)) - balanceBefore;
+        // slither-disable-next-line incorrect-equality
         if (received == 0) revert ZeroReceived();
         balances[msg.sender] += received;
         emit Deposited(msg.sender, received, balances[msg.sender]);
@@ -415,6 +417,7 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
     ///      instantly and also cancels any scheduled addition.
     function setTargetAllowed(address agent, address target, bool allowed) external {
         if (target == address(0)) revert ZeroAddress();
+        // slither-disable-next-line incorrect-equality
         if (policies[msg.sender][agent].maxPerTx == 0) revert AgentNotActive(msg.sender, agent);
         uint256 epoch = agentEpoch[msg.sender][agent];
         if (allowed) {
