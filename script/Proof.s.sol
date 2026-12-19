@@ -42,7 +42,7 @@ contract Proof is Script {
         vault.registerAgent(agent, 25e6, 100e6, targets, uint64(block.timestamp) + 7 days);
 
         // --- Give the agent gas money ---
-        (bool funded,) = agent.call{value: 0.01 ether}("");
+        (bool funded,) = agent.call{value: 0.001 ether}("");
         require(funded, "agent funding failed");
         vm.stopBroadcast();
 

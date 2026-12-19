@@ -158,14 +158,38 @@ matches the vault's holdings. A deposit that delivers zero reverts.
 
 ### Robinhood Chain Testnet (chain ID 46630)
 
-Deployment is scripted and simulated; it broadcasts as soon as the deployer
-is funded with test ETH (see [Deploy](#deploy)).
+Deployed and proof-verified onchain. The contracts are compiled for
+`evm_version = "cancun"`; opcode compatibility on chain 46630 was verified
+at first broadcast — deployment, deposits, payments (including the
+transient-storage reentrancy guard), pauses and withdrawals all executed
+successfully, so no `shanghai` fallback was needed.
 
 - Deployer / owner: `0xCCB4b8Bede9F677ad29efF64151A13316425C1C0`
 - Agent session key: `0xc4710a39DD890eeaD928Df66038189E715ff89EA`
-- MockUSDG: _pending funding_
-- AgentPolicyVault: _pending funding_
+- MockUSDG: [`0x44cf0d947b7f23e6c4e2a13919f4ba2888bb2c0b`](https://explorer.testnet.chain.robinhood.com/address/0x44cf0d947b7f23e6c4e2a13919f4ba2888bb2c0b)
+- AgentPolicyVault: [`0xe3f579afe00fc3ecb5d1d86f190b22dc260335e4`](https://explorer.testnet.chain.robinhood.com/address/0xe3f579afe00fc3ecb5d1d86f190b22dc260335e4)
 - Explorer: https://explorer.testnet.chain.robinhood.com
+
+Proof sequence executed on testnet with `script/proof.sh` (deposit 1,000
+mUSDG; policy 25/tx, 100 rolling 24h, allowlist [CloudAPI, RWA-DCA],
+7-day expiry):
+
+- MockUSDG deploy: [`0xd7f4a780…e100493`](https://explorer.testnet.chain.robinhood.com/tx/0xd7f4a7805856d8db562dad491dc3b907c9067a033ccb7ea0c741e4546e100493)
+- AgentPolicyVault deploy: [`0x7b1f5a21…df46ac`](https://explorer.testnet.chain.robinhood.com/tx/0x7b1f5a2145831dcfbf610fb14aa2c7d21b19c70aa0e67c166a69410c8edf46ac)
+- Deposit 1,000 mUSDG: [`0xff638ba0…f3b082`](https://explorer.testnet.chain.robinhood.com/tx/0xff638ba0b2f46be855e7af0b49323e4ea9d100b630419a92277ab3f4b2f3b082)
+- Register agent: [`0x5a85f5ef…512d49`](https://explorer.testnet.chain.robinhood.com/tx/0x5a85f5effa60293d6fbde1dc549a2712f924b97f2a4a162a3ee7600555512d49)
+- Honest 10 mUSDG payment — owner balance 990, remaining allowance 90:
+  [`0x8f361fd6…fd65c`](https://explorer.testnet.chain.robinhood.com/tx/0x8f361fd6bf1065b8ff57c310f7b473ad8276dbfd3dfb63db1d6ed229b44fd65c)
+- Rogue 500 mUSDG drain — reverted `ExceedsPerTxCap(500000000, 25000000)`:
+  [`0x4b348e90…e786f`](https://explorer.testnet.chain.robinhood.com/tx/0x4b348e900eac63f43adf92c3bd0764284223f1a3b2c0fec420cf97cae19e786f)
+- Off-allowlist payment — reverted `TargetNotAllowed`:
+  [`0x1ae9ac5d…e6267`](https://explorer.testnet.chain.robinhood.com/tx/0x1ae9ac5d36ae2c2e95b85c2b8e8383d8e84c2a32ce9dd77231ad1566182e6267)
+- Emergency freeze: [`0xa5226218…a8a4`](https://explorer.testnet.chain.robinhood.com/tx/0xa522621846a062badd2bed4d358b899e4988577530f7892248a0dbdf8ae1a8a4)
+- Valid 5 mUSDG while frozen — reverted `OwnerPaused`:
+  [`0x48b2781e…2bbe`](https://explorer.testnet.chain.robinhood.com/tx/0x48b2781ee383d576382624e47f32475f5ae1f46c969baf45a245187a70942bbe)
+- Owner withdrew 990 mUSDG while paused:
+  [`0xd930295a…89aba`](https://explorer.testnet.chain.robinhood.com/tx/0xd930295a373474d5ea2da8147bef915eb4ec3c7001f73f5a216540e06dd89aba)
+  Final state: CloudAPI 10 mUSDG, owner vault balance 0, owner paused.
 
 ### Local proof run (Anvil, chain 31337)
 
@@ -222,26 +246,33 @@ Solidity 0.8.33, OpenZeppelin Contracts v5.7.0.
 
 ```bash
 forge build
-forge test          # 70 tests: unit + fuzz + invariant suites
+forge test          # 81 tests: unit + fuzz + invariant suites
 forge coverage      # 100% lines/statements/branches/functions on both contracts
 ```
 
 Test coverage includes: token-bucket refill maths and boundary-burst
 regression, per-tx and velocity-cap reverts, cap lowering saturation,
 allowlist epochs after revoke, timelocked increases (not-effective-before,
-effective-after, cancel, agent exploitation attempts), guardian
-pause-only semantics, EIP-712 signed payments (replay, nonce cancel,
-deadline, wrong-chain and wrong-vault domains, relayer tampering, ERC-1271
-signers), fee-on-transfer deposit accounting, reentrancy attempts from a
-malicious token, multi-owner isolation, and solvency/bucket invariants
-under random deposits, withdrawals, payments, cap changes, pauses, and
-time warps — for both a standard token and a fee-on-transfer token.
+effective-after, cancel, stale-pending cancellation on decrease, agent
+exploitation attempts), the vault-as-target guard on every target-adding
+path, guardian pause-only semantics, EIP-712 signed payments (replay,
+nonce cancel, deadline, wrong-chain and wrong-vault domains, relayer
+tampering, ERC-1271 signers including a reverting signer), fee-on-transfer
+deposit accounting, blacklist-token graceful-revert behaviour, reentrancy
+attempts from a malicious token, multi-owner isolation, and
+solvency/bucket invariants under random deposits, withdrawals, payments,
+cap changes, pauses, and time warps — for both a standard token and a
+fee-on-transfer token. A rolling-window invariant additionally proves the
+velocity bound over the recorded payment history (direct and signed
+payments, cap changes, revokes interleaved): spend over any
+payment-anchored window never exceeds `maxCap + maxCap * window / 86400`.
 
 Static analysis (Slither): no High or Medium findings. Three
 `incorrect-equality` notes are deliberate exact-zero/sentinel checks,
 annotated in code; `timestamp` notes are day-granularity uses (24h bucket,
 session expiry, 24h timelock) where validator drift of seconds is
-immaterial.
+immaterial. See [SECURITY.md](SECURITY.md) for the threat model, known
+design limits, and the full triage.
 
 ## Deploy
 

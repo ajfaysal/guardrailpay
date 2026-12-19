@@ -53,7 +53,7 @@ cast send "$VAULT" "agentPay(address,address,uint256)" "$OWNER" "$ROGUE_TARGET" 
   --rpc-url "$RPC_URL" --private-key "$AGENT_PRIVATE_KEY" --gas-limit 200000 || true
 
 echo "== Kill-switch: owner freezes =="
-cast send "$VAULT" "emergencyPause()" --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY" >/dev/null
+cast send "$VAULT" "emergencyPause()" --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY"
 
 echo "== Rogue attempt 3: valid 5 mUSDG while frozen (expect OwnerPaused, status 0) =="
 cast send "$VAULT" "agentPay(address,address,uint256)" "$OWNER" "$CLOUD_API" 5000000 \
@@ -61,7 +61,7 @@ cast send "$VAULT" "agentPay(address,address,uint256)" "$OWNER" "$CLOUD_API" 500
 
 echo "== Owner withdraws 990 mUSDG while paused (must succeed) =="
 cast send "$VAULT" "withdraw(uint256)" 990000000 \
-  --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY" >/dev/null
+  --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY"
 
 echo "== Final state =="
 echo -n "CloudAPI balance (mUSDG base units, expect 10000000): "

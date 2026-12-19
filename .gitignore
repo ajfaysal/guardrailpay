@@ -10,3 +10,6 @@ broadcast/**/dry-run/
 .env
 *.key
 lcov.info
+
+# Forge broadcast lock artefacts
+*.recovery.lock
