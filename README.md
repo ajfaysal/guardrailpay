@@ -1,26 +1,43 @@
 # GuardRailPay
 
-**Policy-enforced agentic payments on Robinhood Chain.**
+**The non-custodial USDG spending firewall for AI agents on Robinhood
+Chain — hard onchain velocity caps, merchant allowlists, and an instant
+kill-switch, so you can automate bills, APIs, and RWA DCA without ever
+risking a wallet drain.**
 
-GuardRailPay is a non-custodial vault that lets you fund AI agents with USDG
-while the chain itself enforces the rules: per-transaction caps, daily caps,
-recipient allowlists, session expiry, and an instant kill-switch. The agent
-holds a scoped session key; it can only ever spend inside the policy you set
-onchain. If the agent goes rogue — or its key leaks — the worst case is
-bounded by the policy, and you can freeze it in one transaction.
+GuardRailPay is a vault that lets you fund AI agents with USDG while the
+chain itself enforces the rules: per-transaction caps, a rolling velocity
+cap, recipient allowlists, session expiry, timelocked limit increases, and
+a pause-only guardian. The agent holds a scoped session key; it can only
+ever spend inside the policy you set onchain. If the agent goes rogue — or
+its key leaks — the worst case is bounded by the policy, and you can freeze
+it in one transaction.
 
 Built by DevFaysal.
 
-## Why
+## Why GuardRailPay
 
-AI agents that pay for APIs, data, and services need spending power, but
-handing an agent a raw private key means handing it the whole balance.
-GuardRailPay splits the roles:
+- **Zero smart-account migration friction.** Works today with any EOA,
+  embedded wallet, or smart account (EIP-712 signed intents + ERC-1271)
+  without forcing users onto a new bundler or account-abstraction stack.
+- **Financial-risk invariants, not coarse selector permissions.** Generic
+  session keys allow "call transfer." GuardRailPay enforces continuous
+  financial risk bounds: per-tx cap + rolling 24h velocity cap + strict
+  target allowlist + timelocked limit increases + instant guardian pause
+  with guaranteed owner withdrawal.
+- **Native fit for Robinhood Chain + USDG.** Built directly around
+  Robinhood Chain's retail and RWA finance thesis and USDG payments, with
+  zero-jargon consumer UX and verifiable onchain security proofs (fuzz +
+  invariant suites, static analysis).
 
-- **Owner** — holds the funds, sets the policy, can pause or revoke at any
-  moment, and can always withdraw. Funds can never be trapped.
-- **Agent** — a session key that can call exactly one fund-moving function,
-  `agentPay`, and only inside the owner's policy.
+## Roles
+
+- **Owner** — holds the funds, sets the policy, can pause, revoke, or
+  withdraw at any moment. Funds can never be trapped.
+- **Agent** — a session key that can pay only inside the owner's policy,
+  directly or via signed payment intents any relayer may submit.
+- **Guardian** (optional) — a watchtower address that can *only* pause the
+  owner's agents. It cannot unpause, withdraw, or change policy.
 - **Vault** — the contract that checks every rule onchain before any token
   moves. No offchain server decides whether a payment is allowed.
 
@@ -30,23 +47,27 @@ GuardRailPay splits the roles:
 flowchart LR
     subgraph Owner["Owner (human)"]
         O[Owner wallet]
+        G[Guardian watchtower]
     end
     subgraph Agents["Agents (session keys)"]
-        A1[Research agent]
-        A2[Trading agent]
+        A1[API agent]
+        A2[DCA agent]
     end
     subgraph Vault["AgentPolicyVault"]
-        P[Policy engine<br/>caps · allowlist · expiry · pause]
+        P[Policy engine<br/>caps · bucket · allowlist · timelock · pause]
         B[(Per-owner balances)]
     end
     T[USDG token]
-    R1[API provider]
-    R2[Data service]
+    R1[CloudAPI]
+    R2[RWA-DCA]
+    RL[Relayer]
 
     O -- deposit / withdraw --> Vault
-    O -- registerAgent · pause · revoke --> P
+    O -- register · schedule · pause · revoke --> P
+    G -- guardianPause --> P
     A1 -- agentPay --> P
-    A2 -- agentPay --> P
+    A2 -- signed intent --> RL
+    RL -- agentPayWithSignature --> P
     P -- checks pass --> B
     B -- transfer --> R1
     B -- transfer --> R2
@@ -60,47 +81,73 @@ Each `(owner, agent)` pair has an independent policy:
 | Field          | Meaning                                                                 |
 | -------------- | ----------------------------------------------------------------------- |
 | `maxPerTx`     | Hard cap on a single payment.                                           |
-| `dailyCap`     | Hard cap on cumulative spend per 24h window.                            |
-| `windowStart`  | Anchor of the current 24h window (set at the first spend after a lapse). |
-| `spentInWindow`| Cumulative spend inside the current window.                             |
+| `dailyCap`     | Token-bucket capacity: maximum burst, refilling at `dailyCap` per 24h.  |
+| `bucketTokens` | Tokens available at `lastRefill`; live availability adds accrued refill. |
+| `nonce`        | Next expected nonce for signed payment intents.                         |
 | `expiry`       | Session expiry; valid while `block.timestamp <= expiry`.                |
 | `active`       | `false` after `revokeAgent`; re-registering reactivates.                |
-| allowlist      | Per-agent set of recipient addresses the agent may pay.                 |
+| allowlist      | Per-agent recipients, scoped to the agent's current epoch (see below).  |
 
-`agentPay(owner, target, amount)` evaluates, in order:
+A payment (direct or signed) evaluates, in order:
 
-1. Owner not paused (`emergencyPause` kill-switch)
+1. Owner not paused (owner or guardian kill-switch)
 2. Agent active for that owner
 3. Session not expired
 4. Amount non-zero, target non-zero
 5. `amount <= maxPerTx`
-6. Target on the agent's allowlist
-7. Window roll-forward, then `spentInWindow + amount <= dailyCap`
+6. Target on the agent's allowlist (current epoch)
+7. Token bucket holds at least `amount` (rolling velocity cap)
 8. Owner balance covers the amount
 
 Any violation reverts with a descriptive custom error (for example
-`ExceedsPerTxCap(500000000, 100000000)`) and changes no state. The
+`ExceedsPerTxCap(500000000, 25000000)`) and changes no state. The
 `checkPolicy` view runs the identical checks offchain so agents and UIs can
-pre-flight a payment and surface the exact reason it would fail.
-On success, the window accounting and the owner's balance are debited
-*before* the token transfer (checks-effects-interactions), and every
-fund-moving entry point is reentrancy-guarded.
+pre-flight a payment and surface the exact reason it would fail. On
+success, the bucket and the owner's balance are debited *before* the token
+transfer (checks-effects-interactions), and every fund-moving entry point
+is reentrancy-guarded.
 
-Design decisions worth knowing:
+### Rolling velocity cap (token bucket)
 
-- **Violations revert; they are not half-executed.** A reverted transaction
-  is still visible in the explorer with its decoded custom error, which is
-  the audit trail for blocked spends. `checkPolicy` exists for pre-flight.
-- **Anchored 24h window.** The window resets 24h after its anchor (the
-  first spend after a lapse), not at calendar midnight. Boundary behaviour
-  is pinned by tests.
-- **Re-registering preserves window spend.** Updating caps or expiry never
-  launders a fresh daily allowance.
-- **Pause is per-owner.** There is no global admin and no upgrade path.
-  Pausing freezes agents only; `withdraw` always works.
-- **Isolation.** Policies and balances are keyed by owner; one owner's
-  agent cannot touch another owner's funds, even if the same agent address
-  serves several owners under different policies.
+The daily cap is a token bucket, not a fixed window: capacity `dailyCap`,
+refill `dailyCap / 86400` per second, computed with 512-bit `mulDiv` and
+floored (rounding favours the vault). Spend over any interval of length T
+is bounded by `dailyCap + dailyCap * T / 86400`, so there is no window
+boundary to straddle — the classic "spend the full cap at 23:59 and again
+at 00:00" doubling is impossible (regression-tested).
+
+### Timelocked increases, instant decreases
+
+Raising `maxPerTx` or `dailyCap`, extending a live session, or adding a
+target schedules the change; it takes effect after `INCREASE_DELAY`
+(24 hours) via `executePendingIncrease` / `activateTarget` (permissionless
+execution; the owner can cancel any time before). Decreases, target
+removals, pauses, and revocations apply instantly. A brand-new agent
+starts immediately; reviving an expired or revoked agent applies instantly
+at no more than its previous caps, with any excess scheduled.
+
+### Allowlist epochs
+
+Revoking an agent increments its allowlist epoch and signature nonce and
+clears any scheduled increase. Allowlist entries and scheduled target
+additions from before the revocation belong to the old epoch and can never
+be inherited or activated by a re-registered agent.
+
+### Signed payment intents
+
+`agentPayWithSignature` accepts an EIP-712 `PaymentIntent(owner, agent,
+target, amount, nonce, deadline)` signed by the agent under this vault's
+domain (bound to the deployment chain and contract address). Any relayer
+may submit; the relayer cannot alter amount, target, or owner. EOA
+signatures and ERC-1271 contract signers are both accepted. The owner or
+the agent can `cancelNonce` to invalidate outstanding intents. All policy
+checks apply identically to direct payments.
+
+### Deposits
+
+Deposits credit the amount actually received (balance-delta accounting),
+so fee-on-transfer tokens credit net of their fee and the ledger always
+matches the vault's holdings. A deposit that delivers zero reverts.
 
 ## Contracts
 
@@ -122,47 +169,79 @@ is funded with test ETH (see [Deploy](#deploy)).
 
 ### Local proof run (Anvil, chain 31337)
 
-The full demo flow was executed end-to-end against a local chain with the
-same scripts used for testnet:
+The full demo sequence was executed end-to-end against a local chain with
+the same scripts used for testnet (`script/proof.sh`):
 
-- MockUSDG: `0x44cf0D947B7F23E6C4e2a13919f4Ba2888bB2C0B`
-- AgentPolicyVault: `0xe3F579aFe00fC3ECB5d1D86f190B22dC260335e4`
-- Honest payment (10 mUSDG): `0xcd0124b99ef03430cd04ef7af91a9d6caca88113942c5b3fc9a83594507ca795`
-- Rogue 500 mUSDG drain attempt — reverted `ExceedsPerTxCap`: `0xb1e887b85f4e98c0b3996bdeed7eee7e61fabc99f620ebf269a273b856c405eb`
-- Off-allowlist attempt — reverted `TargetNotAllowed`: `0x2ddea40a5214011504c89c897482813aed0fb734df05dedd18b2d12a06b043b1`
-- Kill-switch pause + full owner withdrawal while paused: succeeded; final
-  target balance 10 mUSDG, owner vault balance 0.
+- MockUSDG: `0x5FbDB2315678afecb367f032d93F642f64180aa3`
+- AgentPolicyVault: `0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512`
+- Honest payment (10 mUSDG): `0x5bdead54cb6b26bed99352d7f1add761618999ab4a7a26477416a7b5b13e75e0`
+  — owner balance 990 mUSDG, remaining allowance 90 mUSDG.
+- Rogue 500 mUSDG drain — reverted `ExceedsPerTxCap(500000000, 25000000)`:
+  `0x0536cef495d943f453eb713170be52c745e0827f1f5ca39ae98c32a45a1d8438`
+- Off-allowlist payment — reverted `TargetNotAllowed`:
+  `0xf78bc53c73a175409c821a6ecf76c6b227293bb5162a6ce2365a239355754979`
+- Freeze, then a valid 5 mUSDG payment — reverted `OwnerPaused`:
+  `0xd46292fc536ca0a5456e7ec6eb8f963852474bd46d14519626ce7dfbced462e3`
+- Owner withdrew 990 mUSDG while paused:
+  `0xf166c5be5f94e0be7e000608445c199dd763e102808ab9432db939de0f44c9f3`
+  Final state: CloudAPI 10 mUSDG, owner vault balance 0.
 
-## Demo flow
+## Demo flow (60 seconds)
 
-1. Owner claims test ETH, deploys (or connects to) the vault, faucets
-   mUSDG, and deposits 1,000 mUSDG.
-2. Owner registers an agent: **100 mUSDG per tx, 250 mUSDG per day, one
-   allowlisted API provider, 7-day session.**
-3. **Honest agent** pays 10 mUSDG for an API call → succeeds, `AgentPaid`
-   event emitted, window spend updates.
-4. **Rogue agent** tries to drain 500 mUSDG → reverts onchain with
-   `ExceedsPerTxCap`. Tries an off-allowlist address → reverts with
-   `TargetNotAllowed`. Both attempts are visible as failed transactions.
-5. Owner hits **emergency pause** → every further agent payment reverts
-   with `OwnerPaused`; owner withdraws the full balance in the same state.
+1. Connect on Robinhood Chain Testnet (46630). Deposit **1,000 USDG**. Set
+   policy: **max $25/tx · $100 rolling 24h cap · allowlist [CloudAPI,
+   RWA-DCA] · 7-day expiry**.
+2. **Run Honest Agent ($10 API payment)** → confirms onchain; balance
+   `990 USDG`, remaining 24h allowance `90 USDG`, explorer link shown.
+3. **Simulate Prompt-Injection Attack ($500 drain)** → reverts onchain
+   (`ExceedsPerTxCap`): **"Attack Blocked Onchain — $0 Lost"**.
+4. **1-Click Emergency Freeze** → even a valid $5 payment reverts
+   (`OwnerPaused`); **Owner Withdraw ($990)** succeeds immediately,
+   proving funds can never be trapped.
+5. Trust close: verified contract link, test/coverage/static-analysis
+   badges, roadmap.
+
+## Roadmap
+
+- **M1 — Mainnet & audit (weeks 1–4):** deploy the audited
+  `AgentPolicyVault` on Robinhood Chain Mainnet (4663) with native USDG,
+  complete external security review, and publish an open-source TypeScript
+  SDK (`@guardrailpay/sdk`) for LangChain / MCP agents.
+- **M2 — x402 middleware & gasless UX (weeks 5–8):** an x402-compatible
+  HTTP 402 payment adapter using GuardRailPay EIP-712 signatures plus
+  gasless sponsorship, so retail users pay zero gas.
+- **M3 — Adoption pilot (weeks 9–12):** onboard 5+ pilot API/commerce
+  merchants and 100+ active funded vaults (recurring USDG bills and
+  automated RWA DCA), plus an optional Stylus anomaly-scoring module if
+  volume justifies it.
 
 ## Develop
 
 Requirements: [Foundry](https://getfoundry.sh) (`forge`, `cast`, `anvil`).
+Solidity 0.8.33, OpenZeppelin Contracts v5.7.0.
 
 ```bash
 forge build
-forge test          # unit + fuzz + invariant suites
-forge coverage      # 100% lines/branches/functions on both contracts
+forge test          # 70 tests: unit + fuzz + invariant suites
+forge coverage      # 100% lines/statements/branches/functions on both contracts
 ```
 
-Test coverage includes: normal spends, per-tx and daily cap reverts,
-24h window reset and its exact boundary, allowlist enforcement, session
-expiry boundary, pause/revoke kill-switches (including withdraw-while-paused),
-multi-owner isolation, reentrancy attempts from a malicious token, fuzzed
-policy enforcement, and solvency invariants (vault holdings always exactly
-back owner balances; window spend never exceeds the daily cap).
+Test coverage includes: token-bucket refill maths and boundary-burst
+regression, per-tx and velocity-cap reverts, cap lowering saturation,
+allowlist epochs after revoke, timelocked increases (not-effective-before,
+effective-after, cancel, agent exploitation attempts), guardian
+pause-only semantics, EIP-712 signed payments (replay, nonce cancel,
+deadline, wrong-chain and wrong-vault domains, relayer tampering, ERC-1271
+signers), fee-on-transfer deposit accounting, reentrancy attempts from a
+malicious token, multi-owner isolation, and solvency/bucket invariants
+under random deposits, withdrawals, payments, cap changes, pauses, and
+time warps — for both a standard token and a fee-on-transfer token.
+
+Static analysis (Slither): no High or Medium findings. Three
+`incorrect-equality` notes are deliberate exact-zero/sentinel checks,
+annotated in code; `timestamp` notes are day-granularity uses (24h bucket,
+session expiry, 24h timelock) where validator drift of seconds is
+immaterial.
 
 ## Deploy
 
@@ -180,7 +259,7 @@ PRIVATE_KEY=0x... forge script script/Deploy.s.sol \
   --rpc-url robinhood_testnet --broadcast
 ```
 
-3. Run the full proof (honest payment + onchain rogue attempts):
+3. Run the full proof (demo sequence incl. onchain rogue attempts):
 
 ```bash
 RPC_URL=https://rpc.testnet.chain.robinhood.com \
@@ -194,12 +273,18 @@ committed.
 
 - No admin keys, no upgradeability, no pause that can trap owner funds.
 - Checks-effects-interactions plus `ReentrancyGuard` on every fund-moving
-  function; `SafeERC20` for all token movements, so a callback-bearing or
-  non-standard token cannot reenter or silently fail.
-- All policy arithmetic is checked (Solidity 0.8.24); window and expiry
-  boundaries are pinned by tests.
-- `block.timestamp` is used at day granularity (24h windows, session
-  expiry), where validator-level drift of seconds is immaterial.
+  function; `SafeERC20` for all token movements.
+- Balance-delta deposit accounting: the ledger always matches holdings,
+  including with fee-on-transfer tokens.
+- Limit increases are timelocked (24h) with owner cancellation; decreases,
+  pauses, and revocations are instant. A guardian can only pause.
+- Revocation bumps the allowlist epoch and signature nonce: stale targets
+  and outstanding signed intents die with the revocation.
+- EIP-712 domain separation binds signatures to this contract and chain;
+  per-agent nonces prevent replay; deadlines bound intent lifetime.
+- All arithmetic is checked (Solidity 0.8.33); bucket refill uses 512-bit
+  `mulDiv` and floors; timestamp casts are range-checked and revert on
+  overflow instead of truncating.
 - The token address is immutable: production deployment points the vault
   at the real USDG contract; `MockUSDG` exists only for testnet demos.
 
@@ -209,7 +294,7 @@ committed.
 contracts/   AgentPolicyVault.sol, MockUSDG.sol
 test/        Foundry unit, fuzz, and invariant tests
 script/      Deploy.s.sol, Proof.s.sol, proof.sh
-frontend/    Demo dashboard (in progress)
+frontend/    Demo dashboard (starts after contract audit)
 ```
 
 ## License
