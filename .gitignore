@@ -13,3 +13,6 @@ lcov.info
 
 # Forge broadcast lock artefacts
 *.recovery.lock
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo

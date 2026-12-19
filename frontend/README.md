@@ -1,18 +1,24 @@
-# GuardRailPay — Demo Frontend
+# GuardRailPay Frontend
 
-Status: **not started yet.** The demo dashboard is built only after the
-smart contracts pass independent security review, so the UI integrates
-against a frozen contract interface.
+Single-page interactive demo for the GuardRailPay vault on Robinhood Chain
+Testnet (chain ID 46630).
 
-Planned scope (single-page dashboard, Robinhood Chain Testnet 46630):
+- **Read-only proof mode** works with no wallet: live onchain state plus the
+  verified proof timeline (honest payment, blocked attacks, freeze, blocked
+  payment while frozen, owner withdrawal while frozen).
+- **Interactive console** with a connected wallet: fund the vault with test
+  mUSDG, set the agent policy (per-transaction cap, rolling 24h velocity cap,
+  allowlist, expiry, guardian), run honest vs rogue agent simulations with
+  live `checkPolicy` pre-flight, EIP-712 signed payment intents, and the
+  emergency kill-switch.
+- The agent acts through a browser-local session key (testnet demo key only),
+  mirroring how an autonomous agent spends inside its onchain policy.
 
-- Wallet connect + network guard (chain ID 46630)
-- Policy builder: per-tx cap, daily cap, target allowlist, session expiry
-- Live simulations: "Honest agent pays $10" vs "Rogue agent tries $500 drain"
-- Real-time transaction links to the testnet explorer, including reverted
-  rogue attempts with decoded policy errors
-- One-click kill-switch (pause / revoke) and owner withdrawal
+Stack: Vite + React + TypeScript + viem + Tailwind CSS. ABIs are exported
+from the frozen `v1-abi-freeze` build artifacts.
 
-The contract interface it will consume is defined in
-`../contracts/AgentPolicyVault.sol` (`agentPay`, `checkPolicy`,
-`remainingDailyAllowance`, `getPolicy`, and the `AgentPaid` event).
+```bash
+npm install
+npm run dev    # local development
+npm run build  # production build (dist/)
+```
