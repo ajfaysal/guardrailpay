@@ -29,7 +29,7 @@ export const RPC_URL = 'https://rpc.testnet.chain.robinhood.com';
 
 export const publicClient = createPublicClient({
   chain: robinhoodTestnet,
-  transport: http(RPC_URL),
+  transport: http(RPC_URL, { timeout: 10_000, retryCount: 1, retryDelay: 400 }),
 });
 
 export const VAULT: Address = '0xe3f579afe00fc3ecb5d1d86f190b22dc260335e4';
@@ -118,8 +118,91 @@ export const VIOLATIONS = [
 
 export interface DecodedError {
   name: string;
+  /** Parameterized display, e.g. "ExceedsPerTxCap ($500.00 > $25.00 cap)". */
+  detail: string;
   copy: string;
   raw: boolean;
+}
+
+function errorDetail(name: string, args: readonly unknown[]): string {
+  const a = args as bigint[];
+  switch (name) {
+    case 'ExceedsPerTxCap':
+      return `ExceedsPerTxCap ($${fmt(a[0])} > $${fmt(a[1])} cap)`;
+    case 'ExceedsDailyCap':
+      return `ExceedsDailyCap ($${fmt(a[0])} > $${fmt(a[1])} remaining)`;
+    case 'InsufficientBalance':
+      return `InsufficientBalance (vault $${fmt(a[0])} < $${fmt(a[1])} needed)`;
+    case 'TargetNotAllowed':
+      return `TargetNotAllowed (${shortAddr(String(args[0] ?? ''))})`;
+    case 'OwnerPaused':
+      return 'OwnerPaused (vault frozen)';
+    default:
+      return name;
+  }
+}
+
+function decodedFrom(name: string, args: readonly unknown[]): DecodedError {
+  return { name, detail: errorDetail(name, args), copy: errorCopy(name, args), raw: false };
+}
+
+function tryDecodeHex(data: unknown): DecodedError | null {
+  if (typeof data !== 'string' || !data.startsWith('0x') || data.length < 10) return null;
+  try {
+    const decoded = decodeErrorResult({ abi: vaultAbi, data: data as Hex });
+    return decodedFrom(decoded.errorName, decoded.args ?? []);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Decode a revert from any thrown viem error. Handles every shape viem and
+ * JSON-RPC transports produce: ABI-decoded `data` objects (simulateContract),
+ * raw hex on `.raw` / `.data` / nested RPC `data.data`, and hex embedded in
+ * messages. Raw/empty reverts (N1) fall back gracefully.
+ */
+export function decodeRevert(err: unknown): DecodedError {
+  const seen = new Set<unknown>();
+  let cur: unknown = err;
+  while (cur && typeof cur === 'object' && !seen.has(cur)) {
+    seen.add(cur);
+    const node = cur as {
+      data?: unknown;
+      raw?: unknown;
+      cause?: unknown;
+      message?: string;
+    };
+    // 1) viem already ABI-decoded it (simulateContract / readContract paths)
+    const d = node.data;
+    if (d && typeof d === 'object') {
+      const obj = d as { errorName?: string; args?: readonly unknown[]; data?: unknown };
+      if (typeof obj.errorName === 'string' && obj.errorName) {
+        return decodedFrom(obj.errorName, obj.args ?? []);
+      }
+      // nested JSON-RPC error payload: { data: '0x…' }
+      const nested = tryDecodeHex(obj.data);
+      if (nested) return nested;
+    }
+    // 2) raw revert hex on .raw or .data
+    const fromRaw = tryDecodeHex(node.raw) ?? tryDecodeHex(d);
+    if (fromRaw) return fromRaw;
+    // 3) hex embedded in the message (last resort)
+    if (typeof node.message === 'string') {
+      const m = node.message.match(/0x[0-9a-fA-F]{8,}/);
+      if (m) {
+        const fromMsg = tryDecodeHex(m[0]);
+        if (fromMsg) return fromMsg;
+      }
+    }
+    cur = node.cause;
+  }
+  return {
+    name: 'RawRevert',
+    detail: 'RawRevert',
+    copy: 'Blocked: the transaction reverted without a decodable reason (treated as a validation failure — no funds moved).',
+    raw: true,
+  };
 }
 
 function errorCopy(name: string, args: readonly unknown[]): string {
@@ -180,30 +263,6 @@ function errorCopy(name: string, args: readonly unknown[]): string {
     default:
       return `Transaction reverted (${name}).`;
   }
-}
-
-/** Decode a revert from any thrown viem error; handles raw/empty reverts (N1). */
-export function decodeRevert(err: unknown): DecodedError {
-  const seen = new Set<unknown>();
-  let cur: unknown = err;
-  while (cur && typeof cur === 'object' && !seen.has(cur)) {
-    seen.add(cur);
-    const data = (cur as { data?: Hex }).data;
-    if (data && data !== '0x' && data.length >= 10) {
-      try {
-        const decoded = decodeErrorResult({ abi: vaultAbi, data });
-        return { name: decoded.errorName, copy: errorCopy(decoded.errorName, decoded.args ?? []), raw: false };
-      } catch {
-        /* fall through */
-      }
-    }
-    cur = (cur as { cause?: unknown }).cause;
-  }
-  return {
-    name: 'RawRevert',
-    copy: 'Blocked: the transaction reverted without a decodable reason (treated as a validation failure — no funds moved).',
-    raw: true,
-  };
 }
 
 /** The six live onchain proof transactions from the verified testnet run. */
@@ -438,6 +497,8 @@ export interface SimulationResult {
   violation: number;
   violationName: string;
   errorName: string;
+  /** Parameterized error display, e.g. "ExceedsPerTxCap ($500.00 > $25.00 cap)". */
+  errorDetail: string;
   copy: string;
   raw: boolean;
   rails: RailCheck[];
@@ -509,12 +570,19 @@ export async function simulatePayment(
   const nowSec = BigInt(Math.floor(Date.now() / 1000));
   const paused = frozenOverride ? true : pausedLive;
 
-  // eth_call the real payment to capture the exact revert payload.
-  let decoded: DecodedError = { name: 'None', copy: 'Policy check passed — this payment is allowed.', raw: false };
+  // ABI-aware simulation of the real payment: viem decodes parameterized
+  // custom errors (ExceedsPerTxCap etc.) against the frozen ABI.
+  let decoded: DecodedError = { name: 'None', detail: 'None', copy: 'Policy check passed — this payment is allowed.', raw: false };
   let callOk = false;
   try {
-    const data = encodeFunctionData({ abi: vaultAbi, functionName: 'agentPay', args: [owner, target, amount] });
-    await publicClient.call({ account: agent, to: VAULT, data, stateOverride });
+    await publicClient.simulateContract({
+      address: VAULT,
+      abi: vaultAbi,
+      functionName: 'agentPay',
+      args: [owner, target, amount],
+      account: agent,
+      stateOverride,
+    });
     callOk = true;
   } catch (e) {
     decoded = decodeRevert(e);
@@ -559,6 +627,7 @@ export async function simulatePayment(
     violation,
     violationName: VIOLATIONS[violation] ?? 'Unknown',
     errorName: finalOk ? 'None' : decoded.name,
+    errorDetail: finalOk ? 'None' : decoded.detail,
     copy: finalOk ? 'Allowed — every guardrail passes.' : decoded.copy,
     raw: decoded.raw,
     rails,

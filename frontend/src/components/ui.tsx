@@ -74,7 +74,7 @@ export function AllowanceBar({ remaining, cap, label = 'Rolling 24h allowance' }
         <span className="min-w-0 truncate text-xs font-semibold tracking-wide text-zinc-400 uppercase">{label}</span>
         <span className="tnum font-mono text-sm whitespace-nowrap text-zinc-200">
           {remaining !== undefined ? `$${fmt(remaining)}` : '—'}
-          <span className="text-zinc-500"> / {cap !== undefined ? `$${fmt(cap)}` : '—'}</span>
+          <span className="text-zinc-400"> / {cap !== undefined ? `$${fmt(cap)}` : '—'}</span>
         </span>
       </div>
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label={label}>
@@ -87,9 +87,9 @@ export function AllowanceBar({ remaining, cap, label = 'Rolling 24h allowance' }
 export function Stat({ label, children, sub }: { label: string; children: ReactNode; sub?: ReactNode }) {
   return (
     <div className="min-w-0">
-      <p className="text-[11px] font-semibold tracking-[0.08em] text-zinc-500 uppercase">{label}</p>
+      <p className="text-[11px] font-semibold tracking-[0.08em] text-zinc-400 uppercase">{label}</p>
       <p className="tnum mt-1 truncate text-base font-semibold text-zinc-50">{children}</p>
-      {sub && <p className="mt-0.5 text-xs text-zinc-500">{sub}</p>}
+      {sub && <p className="mt-0.5 text-xs text-zinc-400">{sub}</p>}
     </div>
   );
 }

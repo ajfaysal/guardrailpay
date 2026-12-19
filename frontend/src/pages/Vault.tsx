@@ -34,8 +34,8 @@ export default function Vault() {
   const { owner, setModalOpen, demo } = useWallet();
   return (
     <div className="mx-auto max-w-6xl px-5 pt-12 pb-4 sm:px-8 sm:pt-16">
-      <h1 className="text-3xl font-bold tracking-tight text-zinc-50 sm:text-4xl">Vault</h1>
-      <p className="mt-2 max-w-2xl text-[15px] leading-relaxed text-zinc-400">
+      <h1 className="font-display text-3xl font-bold text-zinc-50 sm:text-4xl">Vault</h1>
+      <p className="mt-2 max-w-2xl text-[15px] leading-relaxed text-zinc-300">
         Your USDG stays yours. The vault only lets your agent spend inside the policy you set — and you can freeze it
         or withdraw everything at any moment.
       </p>
@@ -64,12 +64,12 @@ function DemoPreview() {
       <div className="card mt-6 p-6 sm:p-8">
         <div className="flex flex-wrap items-start justify-between gap-6">
           <div>
-            <p className="text-xs font-semibold tracking-[0.08em] text-zinc-500 uppercase">Demo vault balance</p>
+            <p className="text-xs font-semibold tracking-[0.08em] text-zinc-400 uppercase">Demo vault balance</p>
             <p className="tnum mt-2 text-5xl font-bold tracking-tight text-zinc-50">
               {demo.vaultBalance !== undefined ? `$${fmt(demo.vaultBalance)}` : <Skeleton className="h-12 w-56" />}
-              <span className="ml-2 text-lg font-medium text-zinc-500">mUSDG</span>
+              <span className="ml-2 text-lg font-medium text-zinc-400">mUSDG</span>
             </p>
-            <p className="mt-2 text-sm text-zinc-500">Guarded by an active agent policy on Chain 46630.</p>
+            <p className="mt-2 text-sm text-zinc-400">Guarded by an active agent policy on Chain 46630.</p>
           </div>
           <span className={`badge ${demo.paused ? 'badge-rose' : 'badge-mint'}`}>
             <span className={`h-1.5 w-1.5 rounded-full ${demo.paused ? 'bg-rose-400' : 'bg-emerald-400'}`} />
@@ -77,7 +77,7 @@ function DemoPreview() {
           </span>
         </div>
 
-        <div className="mt-8 max-w-xl">
+        <div className="mt-8 w-full">
           <AllowanceBar remaining={demo.remaining} cap={pol?.dailyCap} />
         </div>
 
@@ -92,17 +92,17 @@ function DemoPreview() {
           <p className="label">Merchant allowlist</p>
           <div className="flex flex-wrap gap-2">
             <span className="badge badge-slate">
-              CloudAPI <span className="font-mono text-zinc-500">{shortAddr(CLOUD_API)}</span>
+              CloudAPI <span className="font-mono text-zinc-400">{shortAddr(CLOUD_API)}</span>
             </span>
             <span className="badge badge-slate">
-              RWA-DCA <span className="font-mono text-zinc-500">{shortAddr(RWA_DCA)}</span>
+              RWA-DCA <span className="font-mono text-zinc-400">{shortAddr(RWA_DCA)}</span>
             </span>
           </div>
           <div className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
-            <p className="flex items-center gap-2 text-zinc-500">
+            <p className="flex items-center gap-2 text-zinc-400">
               Owner <AddressLine address={DEMO_OWNER} label="Demo owner" />
             </p>
-            <p className="flex items-center gap-2 text-zinc-500">
+            <p className="flex items-center gap-2 text-zinc-400">
               Agent <AddressLine address={DEMO_AGENT} label="Demo agent" />
             </p>
           </div>
@@ -355,12 +355,12 @@ function OwnerConsole() {
       <div className="card p-6 sm:p-8">
         <div className="flex flex-wrap items-start justify-between gap-6">
           <div>
-            <p className="text-xs font-semibold tracking-[0.08em] text-zinc-500 uppercase">Your vault balance</p>
+            <p className="text-xs font-semibold tracking-[0.08em] text-zinc-400 uppercase">Your vault balance</p>
             <p className="tnum mt-2 text-5xl font-bold tracking-tight text-zinc-50">
               {mine.vaultBalance !== undefined ? `$${fmt(mine.vaultBalance)}` : <Skeleton className="h-12 w-56" />}
-              <span className="ml-2 text-lg font-medium text-zinc-500">mUSDG</span>
+              <span className="ml-2 text-lg font-medium text-zinc-400">mUSDG</span>
             </p>
-            <p className="mt-2 flex items-center gap-2 text-sm text-zinc-500">
+            <p className="mt-2 flex items-center gap-2 text-sm text-zinc-400">
               Owner <AddressLine address={owner!} label="Your address" />
             </p>
           </div>
@@ -369,9 +369,11 @@ function OwnerConsole() {
             {mine.paused === undefined ? 'Loading…' : mine.paused ? 'Frozen' : 'Kill-switch armed'}
           </span>
         </div>
-        <div className="mt-8 grid gap-8 lg:grid-cols-[1fr_320px]">
-          <AllowanceBar remaining={mine.remaining} cap={pol?.dailyCap} />
-          <div className="grid grid-cols-2 gap-x-6 gap-y-5">
+        <div className="mt-8">
+          <div className="w-full">
+            <AllowanceBar remaining={mine.remaining} cap={pol?.dailyCap} />
+          </div>
+          <div className="mt-6 grid grid-cols-2 gap-x-6 gap-y-5 lg:grid-cols-4">
             <Stat label="Wallet mUSDG">{mine.walletBalance !== undefined ? `$${fmt(mine.walletBalance)}` : '—'}</Stat>
             <Stat label="Wallet ETH">{mine.ownerEth !== undefined ? fmtEth(mine.ownerEth) : '—'}</Stat>
             <Stat label="Per-tx cap">{pol?.active ? `$${fmt(pol.maxPerTx)}` : 'No policy'}</Stat>
@@ -384,7 +386,7 @@ function OwnerConsole() {
         {/* funding */}
         <div className="card flex flex-col p-6">
           <h2 className="text-base font-semibold text-zinc-50">Funding</h2>
-          <p className="mt-1 text-sm leading-relaxed text-zinc-500">Mint free test mUSDG, deposit it into your vault, withdraw any time — even while frozen.</p>
+          <p className="mt-1 text-sm leading-relaxed text-zinc-400">Mint free test mUSDG, deposit it into your vault, withdraw any time — even while frozen.</p>
           <div className="mt-5 space-y-4">
             <div className="flex items-end gap-2">
               <div className="flex-1">
@@ -417,7 +419,7 @@ function OwnerConsole() {
           <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-50">
             <IconSnowflake size={17} className="text-zinc-400" /> Emergency kill-switch
           </h2>
-          <p className="mt-1 text-sm leading-relaxed text-zinc-500">
+          <p className="mt-1 text-sm leading-relaxed text-zinc-400">
             Freezing stops every agent payment instantly. Your funds are never trapped — withdrawals keep working while frozen.
           </p>
           <div className="mt-5 flex flex-wrap gap-2">
@@ -470,14 +472,14 @@ function OwnerConsole() {
       {/* policy builder */}
       <div className="card p-6 sm:p-8">
         <h2 className="text-base font-semibold text-zinc-50">Agent policy</h2>
-        <p className="mt-1 max-w-2xl text-sm leading-relaxed text-zinc-500">
+        <p className="mt-1 max-w-2xl text-sm leading-relaxed text-zinc-400">
           Your agent gets a session key that lives only in this browser. Cap increases are timelocked for 24 hours;
           decreases apply instantly. New merchants are timelocked too — removals are instant.
         </p>
 
         <div className="card-soft mt-5 flex flex-wrap items-center gap-x-5 gap-y-3 px-4 py-3.5">
           <span className="flex items-center gap-2 text-sm text-zinc-400">
-            <IconKey size={15} className="text-zinc-500" /> Session agent
+            <IconKey size={15} className="text-zinc-400" /> Session agent
             {agentAccount ? <AddressLine address={agentAccount.address} label="Agent session key" /> : <Skeleton className="h-4 w-28" />}
           </span>
           <span className="tnum text-sm text-zinc-400">
@@ -513,16 +515,16 @@ function OwnerConsole() {
             <p className="label">Merchant allowlist for this policy</p>
             <div className="space-y-2">
               <label className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-3">
-                <span className="text-sm text-zinc-200">CloudAPI <span className="font-mono text-xs text-zinc-500">{shortAddr(CLOUD_API)}</span></span>
+                <span className="text-sm text-zinc-200">CloudAPI <span className="font-mono text-xs text-zinc-400">{shortAddr(CLOUD_API)}</span></span>
                 <Switch on={useCloud} onToggle={() => setUseCloud((v) => !v)} label="Allow CloudAPI" />
               </label>
               <label className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-3">
-                <span className="text-sm text-zinc-200">RWA-DCA <span className="font-mono text-xs text-zinc-500">{shortAddr(RWA_DCA)}</span></span>
+                <span className="text-sm text-zinc-200">RWA-DCA <span className="font-mono text-xs text-zinc-400">{shortAddr(RWA_DCA)}</span></span>
                 <Switch on={useRwa} onToggle={() => setUseRwa((v) => !v)} label="Allow RWA-DCA" />
               </label>
               {customTargets.map((t) => (
                 <p key={t} className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-3 text-sm text-zinc-200">
-                  Custom merchant <span className="font-mono text-xs text-zinc-500">{shortAddr(t)}</span>
+                  Custom merchant <span className="font-mono text-xs text-zinc-400">{shortAddr(t)}</span>
                   <span className="badge badge-slate">Included</span>
                 </p>
               ))}
@@ -560,7 +562,7 @@ function OwnerConsole() {
                 return (
                   <div key={t.address} className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-3">
                     <span className="text-sm font-medium text-zinc-200">{t.label}</span>
-                    <span className="font-mono text-xs text-zinc-500">{shortAddr(t.address)}</span>
+                    <span className="font-mono text-xs text-zinc-400">{shortAddr(t.address)}</span>
                     <span className={`badge ${t.allowed ? 'badge-mint' : scheduled ? 'badge-amber' : 'badge-slate'}`}>
                       {t.allowed ? 'Active' : scheduled ? (ready ? 'Ready to activate' : `Timelocked until ${fmtDateTime(t.pendingEffectiveAt)}`) : 'Not allowed'}
                     </span>
@@ -600,7 +602,7 @@ function OwnerConsole() {
                 );
               })}
             </div>
-            <p className="mt-3 text-[13px] leading-relaxed text-zinc-500">
+            <p className="mt-3 text-[13px] leading-relaxed text-zinc-400">
               Adding a merchant starts a 24h timelock before it can be activated. Removing one is instant.
             </p>
           </div>
@@ -676,7 +678,7 @@ function OwnerConsole() {
             </>
           )}
         </div>
-        <p className="mt-4 flex items-center gap-2 text-[13px] text-zinc-500">
+        <p className="mt-4 flex items-center gap-2 text-[13px] text-zinc-400">
           <IconShield size={14} className="shrink-0" />
           Raising caps schedules a 24h timelock — a stolen session key can never quietly raise its own limits.
         </p>

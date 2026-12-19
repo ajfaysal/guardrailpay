@@ -1,10 +1,10 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 @import "tailwindcss";
 
 @theme {
   --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace;
-  --color-ink: #09090b;
+  --color-ink: #06070a;
   --color-surface: #111114;
   --color-surface-2: #17171c;
   --color-line: rgba(255, 255, 255, 0.08);
@@ -22,12 +22,35 @@ body {
 }
 
 body {
-  background: #09090b;
+  background: #06070a;
   color: #fafafa;
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   font-feature-settings: "cv11", "ss01";
+}
+
+h1, h2, h3 {
+  font-family: var(--font-display);
+  letter-spacing: -0.03em;
+}
+
+/* headline gradients (solid-color fallback when background-clip:text is unsupported) */
+.headline-silver { color: #fafafa; }
+.headline-emerald { color: #6ee7b7; }
+@supports ((-webkit-background-clip: text) or (background-clip: text)) {
+  .headline-silver {
+    background-image: linear-gradient(to bottom, #ffffff, #ffffff 55%, #d4d4d8);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .headline-emerald {
+    background-image: linear-gradient(to right, #6ee7b7, #2dd4bf);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
 }
 
 ::selection {
@@ -45,6 +68,7 @@ body {
   background: #111114;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 1.25rem;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 .card-soft {
@@ -208,16 +232,34 @@ body {
 .live-dot { animation: pulse-dot 1.8s ease-in-out infinite; }
 
 @keyframes page-in {
-  from { opacity: 0; transform: translateY(10px); }
+  from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: translateY(0); }
 }
-.page-in { animation: page-in 0.35s ease-out both; }
+.page-in { animation: page-in 140ms ease-out both; }
 
 @keyframes rise-in {
-  from { opacity: 0; transform: translateY(10px); }
+  from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: translateY(0); }
 }
-.rise-in { animation: rise-in 0.45s ease-out both; }
+.rise-in { animation: rise-in 140ms ease-out both; }
+
+@keyframes verdict-swap {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.verdict-swap { animation: verdict-swap 140ms ease-out both; }
+
+@keyframes drawer-in {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}
+.drawer-in { animation: drawer-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+@keyframes drawer-backdrop {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.drawer-backdrop { animation: drawer-backdrop 140ms ease-out both; }
 
 @keyframes receipt-in {
   0% { opacity: 0; transform: translateY(14px) scale(0.985); }
@@ -266,9 +308,27 @@ body {
 }
 
 .hero-glow {
+  position: relative;
   background:
-    radial-gradient(720px 360px at 50% -12%, rgba(16, 185, 129, 0.09), transparent 62%),
-    radial-gradient(520px 300px at 88% 4%, rgba(16, 185, 129, 0.05), transparent 60%);
+    radial-gradient(640px 340px at 16% -8%, rgba(16, 185, 129, 0.085), transparent 62%),
+    radial-gradient(560px 300px at 88% -6%, rgba(34, 211, 238, 0.045), transparent 60%),
+    radial-gradient(420px 260px at 70% 0%, rgba(99, 102, 241, 0.04), transparent 62%);
+}
+
+.hero-glow::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1.4px);
+  background-size: 22px 22px;
+  -webkit-mask-image: radial-gradient(ellipse 92% 62% at 50% 0%, black 28%, transparent 76%);
+  mask-image: radial-gradient(ellipse 92% 62% at 50% 0%, black 28%, transparent 76%);
+}
+
+.hero-glow > section {
+  position: relative;
+  z-index: 1;
 }
 
 @media (prefers-reduced-motion: reduce) {

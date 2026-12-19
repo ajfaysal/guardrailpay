@@ -1,5 +1,5 @@
 import { WalletProvider, useWallet } from './lib/wallet';
-import { BottomTabBar, Footer, Toasts, TopBar, WrongChainBanner } from './components/Chrome';
+import { Footer, Toasts, TopBar, WrongChainBanner } from './components/Chrome';
 import ConnectModal from './components/ConnectModal';
 import Overview from './pages/Overview';
 import Simulator from './pages/Simulator';
@@ -21,12 +21,11 @@ function Page() {
 export default function App() {
   return (
     <WalletProvider>
-      <div className="min-h-dvh overflow-x-hidden bg-[#09090b] text-zinc-50">
+      <div className="min-h-dvh overflow-x-hidden bg-[#06070a] text-zinc-50">
         <TopBar />
         <WrongChainBanner />
         <Page />
         <Footer />
-        <BottomTabBar />
         <ConnectModal />
         <Toasts />
       </div>

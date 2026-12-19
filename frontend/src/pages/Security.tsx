@@ -11,6 +11,12 @@ function ArchitectureDiagram() {
           <marker id="arrM" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M0 0L10 5L0 10z" fill="#71717a" />
           </marker>
+          <marker id="arrMG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10z" fill="#10b981" />
+          </marker>
+          <marker id="arrMR" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10z" fill="#f43f5e" />
+          </marker>
         </defs>
         <rect x="55" y="8" width="250" height="72" rx="14" fill="#17171c" stroke="rgba(255,255,255,0.14)" />
         <text x="180" y="40" textAnchor="middle" fill="#fafafa" fontSize="17" fontWeight="600">Owner Wallet</text>
@@ -31,8 +37,8 @@ function ArchitectureDiagram() {
         <rect x="55" y="352" width="250" height="72" rx="14" fill="#17171c" stroke="rgba(255,255,255,0.14)" />
         <text x="180" y="384" textAnchor="middle" fill="#fafafa" fontSize="17" fontWeight="600">Agent</text>
         <text x="180" y="406" textAnchor="middle" fill="#a1a1aa" fontSize="12.5">Session key · EIP-712 intents</text>
-        <path d="M130 428 C 110 452, 100 468, 96 486" fill="none" stroke="#10b981" strokeWidth="2" markerEnd="url(#arrM)" />
-        <path d="M230 428 C 250 452, 260 468, 264 486" fill="none" stroke="#f43f5e" strokeWidth="2" markerEnd="url(#arrM)" />
+        <path d="M130 428 C 110 452, 100 468, 96 486" fill="none" stroke="#10b981" strokeWidth="2" markerEnd="url(#arrMG)" />
+        <path d="M230 428 C 250 452, 260 468, 264 486" fill="none" stroke="#f43f5e" strokeWidth="2" markerEnd="url(#arrMR)" />
         <rect x="20" y="492" width="152" height="76" rx="14" fill="rgba(16,185,129,0.06)" stroke="rgba(16,185,129,0.35)" />
         <text x="96" y="526" textAnchor="middle" fill="#6ee7b7" fontSize="16" fontWeight="600">Merchant</text>
         <text x="96" y="548" textAnchor="middle" fill="#a1a1aa" fontSize="12">Settled</text>
@@ -45,6 +51,12 @@ function ArchitectureDiagram() {
         <defs>
           <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M0 0L10 5L0 10z" fill="#71717a" />
+          </marker>
+          <marker id="arrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10z" fill="#10b981" />
+          </marker>
+          <marker id="arrR" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10z" fill="#f43f5e" />
           </marker>
         </defs>
 
@@ -84,13 +96,13 @@ function ArchitectureDiagram() {
         {/* arrows */}
         <line x1="184" y1="150" x2="244" y2="150" stroke="#71717a" strokeWidth="2" markerEnd="url(#arr)" />
         <line x1="554" y1="150" x2="614" y2="150" stroke="#71717a" strokeWidth="2" markerEnd="url(#arr)" />
-        <path d="M770 130 C 790 115, 795 105, 806 98" fill="none" stroke="#10b981" strokeWidth="2" markerEnd="url(#arr)" />
-        <path d="M770 170 C 790 185, 795 195, 806 202" fill="none" stroke="#f43f5e" strokeWidth="2" markerEnd="url(#arr)" />
+        <path d="M770 130 C 790 115, 795 105, 806 98" fill="none" stroke="#10b981" strokeWidth="2" markerEnd="url(#arrG)" />
+        <path d="M770 170 C 790 185, 795 195, 806 202" fill="none" stroke="#f43f5e" strokeWidth="2" markerEnd="url(#arrR)" />
 
         <text x="214" y="138" textAnchor="middle" fill="#71717a" fontSize="11">funds</text>
         <text x="584" y="138" textAnchor="middle" fill="#71717a" fontSize="11">pays via</text>
       </svg>
-      <p className="mt-4 text-sm leading-relaxed text-zinc-500">
+      <p className="mt-4 text-sm leading-relaxed text-zinc-400">
         The owner funds the vault and sets the rules once. From then on the contract — not the agent, not a server —
         decides whether each payment may settle. Limit increases and new merchants are timelocked for 24 hours, so a
         stolen session key cannot quietly widen its own permissions.
@@ -109,20 +121,22 @@ function ContractCard({ name, address, blurb }: { name: string; address: string;
         </span>
       </div>
       <p className="mt-2 text-sm leading-relaxed text-zinc-400">{blurb}</p>
-      <div className="mt-4 flex items-center gap-2">
-        <code className="tnum min-w-0 flex-1 truncate rounded-lg bg-white/[0.03] px-3 py-2 font-mono text-xs text-zinc-300 ring-1 ring-white/[0.08]" title={address}>
-          {address}
-        </code>
-        <CopyButton text={address} label={`${name} address copied.`} />
+      <div className="mt-auto pt-4">
+        <div className="flex items-center gap-2">
+          <code className="tnum min-w-0 flex-1 truncate rounded-lg bg-white/[0.03] px-3 py-2 font-mono text-xs text-zinc-300 ring-1 ring-white/[0.08]" title={address}>
+            {address}
+          </code>
+          <CopyButton text={address} label={`${name} address copied.`} />
+        </div>
+        <a
+          href={addrUrl(address)}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="ext-link mt-4 inline-flex items-center gap-1 text-sm"
+        >
+          View verified source on Blockscout <IconExternal size={13} />
+        </a>
       </div>
-      <a
-        href={addrUrl(address)}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="ext-link mt-4 inline-flex items-center gap-1 text-sm"
-      >
-        View verified source on Blockscout <IconExternal size={13} />
-      </a>
     </div>
   );
 }
@@ -207,7 +221,7 @@ export default function Security() {
             <div key={s.label} className="card px-5 py-5">
               <p className="tnum truncate text-2xl font-bold tracking-tight text-zinc-50">{s.value}</p>
               <p className="mt-1 text-sm font-semibold text-zinc-200">{s.label}</p>
-              <p className="mt-0.5 text-[13px] leading-relaxed text-zinc-500">{s.sub}</p>
+              <p className="mt-0.5 text-[13px] leading-relaxed text-zinc-400">{s.sub}</p>
             </div>
           ))}
         </div>
@@ -241,7 +255,7 @@ export default function Security() {
             <div key={m.stage} className="card flex flex-col px-6 py-6">
               <p className="flex items-center gap-2">
                 <span className="badge badge-slate">{m.stage}</span>
-                <span className="text-xs font-medium text-zinc-500">{m.weeks}</span>
+                <span className="text-xs font-medium text-zinc-400">{m.weeks}</span>
               </p>
               <h3 className="mt-3 text-[15px] font-semibold text-zinc-50">{m.title}</h3>
               <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">{m.copy}</p>

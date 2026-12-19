@@ -246,3 +246,100 @@ export function IconAlert({ className, size }: IconProps) {
     </svg>
   );
 }
+
+export function IconMenu({ className, size }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M4 6h16M4 12h16M4 18h16" />
+    </svg>
+  );
+}
+
+export function IconGithub({ className, size }: IconProps) {
+  return (
+    <svg width={size ?? 18} height={size ?? 18} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+      <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.27-.01-1.17-.02-2.12-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.19 1.76 1.19 1.03 1.76 2.69 1.25 3.35.96.1-.75.4-1.25.72-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.25 1.28.41.36.78 1.06.78 2.15 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A10.52 10.52 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z" transform="scale(0.96) translate(0.5 0.5)" />
+    </svg>
+  );
+}
+
+/* ---------- wallet brand marks (simplified, inline — no external assets) ---------- */
+
+export function IconMetaMask({ size = 26, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <path d="M12 21.6 4.1 10.6 3.6 3.4l5 3 3.4-1 3.4 1 5-3-.5 7.2Z" fill="#F6851B" />
+      <path d="M5.2 5.6 8 7.2 6.2 9.8Z" fill="#C9620F" />
+      <path d="M18.8 5.6 16 7.2l1.8 2.6Z" fill="#C9620F" />
+      <path d="M8.4 14.2 12 21.6l3.6-7.4-3.6 1.4Z" fill="#FFF3E4" />
+      <ellipse cx="8.9" cy="12" rx="1.05" ry="1.5" fill="#3B2A20" />
+      <ellipse cx="15.1" cy="12" rx="1.05" ry="1.5" fill="#3B2A20" />
+      <path d="M10.9 17.4h2.2L12 19Z" fill="#3B2A20" />
+    </svg>
+  );
+}
+
+export function IconTrust({ size = 26, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <path d="M12 2.4 20 5.4v5.7c0 5-3.4 8.6-8 10.5-4.6-1.9-8-5.5-8-10.5V5.4Z" fill="#3375BB" />
+      <path d="M8.4 11.6 11 14.2l4.6-5.2" fill="none" stroke="#fff" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+export function IconCoinbase({ size = 26, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <circle cx="12" cy="12" r="10" fill="#0052FF" />
+      <circle cx="12" cy="12" r="4.7" fill="#fff" />
+      <rect x="11.4" y="10.6" width="10.6" height="2.8" fill="#0052FF" />
+    </svg>
+  );
+}
+
+export function IconPhantom({ size = 26, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <defs>
+        <linearGradient id="phantom-g" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#AB9FF2" />
+          <stop offset="100%" stopColor="#6C5CE7" />
+        </linearGradient>
+      </defs>
+      <path d="M12 2.8C7.1 2.8 4 6.7 4 11.4V20l3.3-2.4L10 20l2-2.2 2 2.2 2.7-2.4L20 20v-8.6C20 6.7 16.9 2.8 12 2.8Z" fill="url(#phantom-g)" />
+      <ellipse cx="9" cy="11" rx="1.25" ry="2.1" fill="#fff" />
+      <ellipse cx="15" cy="11" rx="1.25" ry="2.1" fill="#fff" />
+    </svg>
+  );
+}
+
+export function IconOkx({ size = 26, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <rect x="2" y="2" width="20" height="20" rx="5" fill="#0A0A0A" stroke="rgba(255,255,255,0.25)" />
+      <g fill="#fff">
+        <rect x="5.4" y="5.4" width="3.9" height="3.9" />
+        <rect x="14.7" y="5.4" width="3.9" height="3.9" />
+        <rect x="10.05" y="10.05" width="3.9" height="3.9" />
+        <rect x="5.4" y="14.7" width="3.9" height="3.9" />
+        <rect x="14.7" y="14.7" width="3.9" height="3.9" />
+      </g>
+    </svg>
+  );
+}
+
+export function IconRainbow({ size = 26, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <rect x="2" y="2" width="20" height="20" rx="5" fill="#191B20" />
+      <g fill="none" strokeWidth="2.1" strokeLinecap="round">
+        <path d="M4.5 17.5a7.5 7.5 0 0 1 15 0" stroke="#FF5A5A" />
+        <path d="M6.9 17.5a5.1 5.1 0 0 1 10.2 0" stroke="#FFB84D" />
+        <path d="M9.3 17.5a2.7 2.7 0 0 1 5.4 0" stroke="#4ADE80" />
+      </g>
+      <circle cx="5" cy="17.8" r="1.7" fill="#FAFAFA" />
+      <circle cx="19" cy="17.8" r="1.7" fill="#FAFAFA" />
+    </svg>
+  );
+}
