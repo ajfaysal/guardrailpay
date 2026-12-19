@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.33;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// @title AgentPolicyVault
 /// @notice Non-custodial vault that lets an owner fund AI agents under strict,
@@ -11,8 +12,9 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /// @dev Design summary:
 ///      - Owners deposit USDG and keep a per-owner balance inside the vault.
 ///      - An owner registers agent addresses (session keys) with a policy:
-///        a per-transaction cap, a daily cap over an anchored 24h window,
-///        a target allowlist, and a session expiry.
+///        a per-transaction cap, a rolling velocity cap enforced by a token
+///        bucket (capacity = daily cap, refill = daily cap per 24h), a
+///        target allowlist, and a session expiry.
 ///      - `agentPay` is the only way an agent can move funds. Every policy
 ///        rule is checked onchain before any token moves; violations revert
 ///        with descriptive custom errors, and `checkPolicy` exposes the same
@@ -30,8 +32,8 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 contract AgentPolicyVault is ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    /// @notice Length of the daily-cap window: 24 hours, anchored at the
-    ///         first spend after the previous window lapses.
+    /// @notice Token-bucket refill period: the bucket refills by `dailyCap`
+    ///         over this many seconds (24 hours), continuously.
     uint64 public constant WINDOW = 1 days;
 
     /// @notice The ERC-20 this vault custodies (USDG in production, a mock on testnet).
@@ -45,9 +47,9 @@ contract AgentPolicyVault is ReentrancyGuard {
 
     struct AgentPolicy {
         uint256 maxPerTx; // hard cap on a single agentPay
-        uint256 dailyCap; // hard cap on cumulative spend per 24h window
-        uint256 spentInWindow; // cumulative spend inside the current window
-        uint64 windowStart; // timestamp anchoring the current window
+        uint256 dailyCap; // token-bucket capacity: max burst + refill budget per 24h
+        uint256 bucketTokens; // tokens available at `lastRefill` (never exceeds dailyCap)
+        uint64 lastRefill; // timestamp of the last bucket update
         uint64 expiry; // session valid while block.timestamp <= expiry
         bool active; // false after revokeAgent; re-registering reactivates
     }
@@ -86,12 +88,7 @@ contract AgentPolicyVault is ReentrancyGuard {
     event Paused(address indexed owner);
     event Unpaused(address indexed owner);
     event AgentPaid(
-        address indexed owner,
-        address indexed agent,
-        address indexed target,
-        uint256 amount,
-        uint256 spentInWindow,
-        uint64 windowStart
+        address indexed owner, address indexed agent, address indexed target, uint256 amount, uint256 bucketRemaining
     );
 
     // ------------------------------------------------------------------
@@ -114,6 +111,36 @@ contract AgentPolicyVault is ReentrancyGuard {
     constructor(IERC20 token_) {
         if (address(token_) == address(0)) revert ZeroAddress();
         token = token_;
+    }
+
+    // ------------------------------------------------------------------
+    // Token bucket (rolling velocity cap)
+    // ------------------------------------------------------------------
+
+    /// @dev Tokens available right now: stored tokens plus refill accrued
+    ///      since `lastRefill` at `dailyCap / WINDOW` per second, capped at
+    ///      `dailyCap`. Refill uses `Math.mulDiv` (512-bit intermediate) and
+    ///      floors, so rounding always favours the vault. Spend over any
+    ///      interval of length T is bounded by `dailyCap + dailyCap * T /
+    ///      WINDOW`; there is no fixed boundary to straddle.
+    function _available(AgentPolicy storage policy, uint64 nowTs) internal view returns (uint256) {
+        uint256 cap = policy.dailyCap;
+        if (cap == 0) return 0;
+        uint256 tokens = policy.bucketTokens;
+        if (tokens >= cap) return cap;
+        uint64 elapsed = nowTs - policy.lastRefill;
+        if (elapsed == 0) return tokens;
+        uint256 refill = elapsed >= WINDOW ? cap : Math.mulDiv(cap, elapsed, WINDOW);
+        uint256 headroom = cap - tokens;
+        return tokens + (refill > headroom ? headroom : refill);
+    }
+
+    /// @dev Settle the bucket to `nowTs` (apply accrued refill, clamp to
+    ///      capacity) and return the available tokens.
+    function _updateBucket(AgentPolicy storage policy, uint64 nowTs) internal returns (uint256 available) {
+        available = _available(policy, nowTs);
+        policy.bucketTokens = available;
+        policy.lastRefill = nowTs;
     }
 
     // ------------------------------------------------------------------
@@ -146,15 +173,19 @@ contract AgentPolicyVault is ReentrancyGuard {
     // ------------------------------------------------------------------
 
     /// @notice Register (or update) an agent session key and its spending policy.
-    /// @dev Re-registering an existing agent updates caps and expiry and
-    ///      reactivates it, but deliberately preserves the current window's
-    ///      spend accounting so an update can never launder a fresh daily
-    ///      allowance. Each address in `targets` is marked allowed; targets
-    ///      not listed keep their previous setting (use `setTargetAllowed`
-    ///      to remove one).
+    /// @dev A brand-new agent starts with a full bucket. Updating an existing
+    ///      agent first settles the bucket under the old cap, so accrued
+    ///      refill is never recomputed retroactively at a new rate. Lowering
+    ///      `dailyCap` preserves the saturating-remaining behaviour: tokens
+    ///      shrink by the cap reduction (floor zero), exactly as if the
+    ///      amount already spent this period counted against the new cap.
+    ///      Raising `dailyCap` leaves current tokens untouched; only the
+    ///      capacity and future refill rate grow. Each address in `targets`
+    ///      is marked allowed; targets not listed keep their previous
+    ///      setting (use `setTargetAllowed` to remove one).
     /// @param agent The agent/session-key address allowed to call `agentPay`.
     /// @param maxPerTx Maximum amount for a single payment. Must be > 0.
-    /// @param dailyCap Maximum cumulative spend per 24h window. Must be > 0.
+    /// @param dailyCap Token-bucket capacity and 24h refill budget. Must be > 0.
     /// @param targets Recipient addresses the agent may pay.
     /// @param expiry Session expiry; valid while block.timestamp <= expiry.
     function registerAgent(address agent, uint256 maxPerTx, uint256 dailyCap, address[] calldata targets, uint64 expiry)
@@ -169,11 +200,24 @@ contract AgentPolicyVault is ReentrancyGuard {
         if (expiry <= nowTs) revert ExpiryInPast(expiry, nowTs);
 
         AgentPolicy storage policy = policies[msg.sender][agent];
+        if (policy.maxPerTx == 0) {
+            // Brand-new agent: start with a full bucket.
+            policy.bucketTokens = dailyCap;
+            policy.lastRefill = nowTs;
+        } else {
+            // Existing agent: settle refill under the old cap first.
+            uint256 settled = _updateBucket(policy, nowTs);
+            if (dailyCap < policy.dailyCap) {
+                // Saturating reduction: spent-equivalent (oldCap - settled)
+                // counts against the new cap.
+                uint256 spentEquivalent = policy.dailyCap - settled;
+                policy.bucketTokens = dailyCap > spentEquivalent ? dailyCap - spentEquivalent : 0;
+            }
+        }
         policy.maxPerTx = maxPerTx;
         policy.dailyCap = dailyCap;
         policy.expiry = expiry;
         policy.active = true;
-        // windowStart / spentInWindow intentionally preserved on update.
 
         for (uint256 i = 0; i < targets.length; ++i) {
             if (targets[i] == address(0)) revert ZeroAddress();
@@ -218,9 +262,9 @@ contract AgentPolicyVault is ReentrancyGuard {
     ///         policy for that owner allows it.
     /// @dev Caller is the agent. Checks run in `PolicyViolation` order; any
     ///      violation reverts with a descriptive custom error and no state
-    ///      changes. On success the window accounting and the owner's
-    ///      balance are debited before the token transfer (CEI), and the
-    ///      whole call is non-reentrant.
+    ///      changes. On success the bucket and the owner's balance are
+    ///      debited before the token transfer (CEI), and the whole call is
+    ///      non-reentrant.
     function agentPay(address owner, address target, uint256 amount) external nonReentrant {
         AgentPolicy storage policy = policies[owner][msg.sender];
         // casting to uint64 is safe: block.timestamp fits in uint64 until year 2554
@@ -236,27 +280,20 @@ contract AgentPolicyVault is ReentrancyGuard {
         if (amount > policy.maxPerTx) revert ExceedsPerTxCap(amount, policy.maxPerTx);
         if (!allowedTargets[owner][msg.sender][target]) revert TargetNotAllowed(target);
 
-        // Roll the 24h window forward if it has lapsed.
-        if (nowTs >= policy.windowStart + WINDOW) {
-            policy.windowStart = nowTs;
-            policy.spentInWindow = 0;
-        }
-        // Saturating: the owner may lower dailyCap below spentInWindow
-        // mid-window; the remainder is then zero, never an underflow.
-        uint256 remaining = policy.dailyCap > policy.spentInWindow ? policy.dailyCap - policy.spentInWindow : 0;
-        if (amount > remaining) revert ExceedsDailyCap(amount, remaining);
+        uint256 available = _updateBucket(policy, nowTs);
+        if (amount > available) revert ExceedsDailyCap(amount, available);
 
         uint256 bal = balances[owner];
         if (amount > bal) revert InsufficientBalance(bal, amount);
 
         // --- Effects ---
-        policy.spentInWindow += amount;
+        policy.bucketTokens = available - amount;
         balances[owner] = bal - amount;
 
         // --- Interaction ---
         token.safeTransfer(target, amount);
 
-        emit AgentPaid(owner, msg.sender, target, amount, policy.spentInWindow, policy.windowStart);
+        emit AgentPaid(owner, msg.sender, target, amount, policy.bucketTokens);
     }
 
     // ------------------------------------------------------------------
@@ -265,7 +302,8 @@ contract AgentPolicyVault is ReentrancyGuard {
 
     /// @notice Pre-flight the exact checks `agentPay` would run, without
     ///         changing state. Returns the first violation found, in the
-    ///         same order `agentPay` evaluates them.
+    ///         same order `agentPay` evaluates them. Bucket availability
+    ///         mirrors the token-bucket maths in `agentPay`.
     function checkPolicy(address owner, address agent, address target, uint256 amount)
         external
         view
@@ -284,23 +322,22 @@ contract AgentPolicyVault is ReentrancyGuard {
         if (amount > policy.maxPerTx) return (false, PolicyViolation.ExceedsPerTxCap);
         if (!allowedTargets[owner][agent][target]) return (false, PolicyViolation.TargetNotAllowed);
 
-        uint256 spent = nowTs >= policy.windowStart + WINDOW ? 0 : policy.spentInWindow;
-        uint256 remaining = policy.dailyCap > spent ? policy.dailyCap - spent : 0;
-        if (amount > remaining) return (false, PolicyViolation.ExceedsDailyCap);
+        uint256 available = _available(policy, nowTs);
+        if (amount > available) return (false, PolicyViolation.ExceedsDailyCap);
         if (amount > balances[owner]) return (false, PolicyViolation.InsufficientBalance);
         return (true, PolicyViolation.None);
     }
 
-    /// @notice How much `agent` can still spend for `owner` in the current
-    ///         window, accounting for a lapsed window.
+    /// @notice How much `agent` can spend for `owner` right now: the token
+    ///         bucket's available tokens, including refill accrued to date.
     function remainingDailyAllowance(address owner, address agent) external view returns (uint256) {
-        AgentPolicy storage policy = policies[owner][agent];
         // forge-lint: disable-next-line(unsafe-typecast)
-        if (uint64(block.timestamp) >= policy.windowStart + WINDOW) return policy.dailyCap;
-        return policy.dailyCap > policy.spentInWindow ? policy.dailyCap - policy.spentInWindow : 0;
+        return _available(policies[owner][agent], uint64(block.timestamp));
     }
 
-    /// @notice Full policy snapshot for a (owner, agent) pair.
+    /// @notice Full policy snapshot for a (owner, agent) pair. `bucketTokens`
+    ///         is the stored value at `lastRefill`; use
+    ///         `remainingDailyAllowance` for the live available amount.
     function getPolicy(address owner, address agent) external view returns (AgentPolicy memory) {
         return policies[owner][agent];
     }

@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.33;
 
 import {Test} from "forge-std/Test.sol";
 import {MockUSDG} from "../contracts/MockUSDG.sol";
 import {AgentPolicyVault} from "../contracts/AgentPolicyVault.sol";
 
-/// @notice Regression test for the anchored-window boundary flaw: with a
-///         fixed 24h window, an agent can spend the full daily cap just
-///         before the window resets and the full cap again just after,
-///         moving 2x the daily cap within seconds.
+/// @notice Regression test for the anchored-window boundary flaw. The
+///         original fixed 24h window let an agent spend the full daily cap
+///         just before the window reset and the full cap again just after,
+///         moving 2x the daily cap within seconds (proven against the old
+///         code in commit be918e3). The token bucket refills continuously,
+///         so the identical sequence is now bounded by the cap plus a few
+///         seconds of refill.
 contract BucketBoundaryTest is Test {
     MockUSDG internal token;
     AgentPolicyVault internal vault;
@@ -36,28 +39,82 @@ contract BucketBoundaryTest is Test {
         vm.stopPrank();
     }
 
-    /// @notice EXPLOIT (anchored window): anchor the window with a 1-unit
-    ///         spend, spend the rest of the cap 10 seconds before the
-    ///         window resets, then spend the full cap again 1 second after
-    ///         the reset. Total moved inside ~11 seconds: 2x the daily cap.
-    function test_BoundaryDoubleSpend() public {
-        // Anchor the window at START_TS.
+    /// @notice The old exploit sequence, now bounded: spend 1 unit, spend
+    ///         the rest of the cap 10 seconds before the old window would
+    ///         have reset, then try to spend the full cap again 1 second
+    ///         after. The bucket has only refilled 11 seconds' worth
+    ///         (31,828 base units), so the second full-cap spend reverts.
+    function test_BoundaryBurstBounded() public {
         vm.prank(agent);
         vault.agentPay(owner, target, 1);
 
-        // 10 seconds before the window resets: spend the remaining cap.
         vm.warp(START_TS + 1 days - 10);
         vm.prank(agent);
         vault.agentPay(owner, target, DAILY_CAP - 1);
 
-        // 1 second after the reset: a fresh window grants the full cap again.
         vm.warp(START_TS + 1 days + 1);
+        // 11 seconds of refill at 250e6/86400 per second, plus the 1 token
+        // left over: 31,829 available, not a fresh 250e6.
+        vm.prank(agent);
+        vm.expectRevert(abi.encodeWithSelector(AgentPolicyVault.ExceedsDailyCap.selector, DAILY_CAP, 31_829));
+        vault.agentPay(owner, target, DAILY_CAP);
+
+        // Spending exactly the refilled amount works.
+        vm.prank(agent);
+        vault.agentPay(owner, target, 31_829);
+
+        // Total across the boundary: cap + 11 seconds of refill, not 2x cap.
+        assertEq(token.balanceOf(target), 250_031_829);
+        assertEq(vault.balances(owner), 1_000e6 - 250_031_829);
+    }
+
+    /// @notice Rolling velocity bound: after draining the bucket, one hour
+    ///         of refill grants exactly one hour's worth of the daily cap.
+    function test_RollingVelocityBound() public {
         vm.prank(agent);
         vault.agentPay(owner, target, DAILY_CAP);
 
-        // 500e6 moved, with 499,999,999 of it inside an 11-second span,
-        // under a 250e6 "daily" cap.
-        assertEq(token.balanceOf(target), 2 * DAILY_CAP);
-        assertEq(vault.balances(owner), 1_000e6 - 2 * DAILY_CAP);
+        vm.warp(START_TS + 1 hours);
+        // 250e6 * 3600 / 86400 = 10,416,666 (floored)
+        assertEq(vault.remainingDailyAllowance(owner, agent), 10_416_666);
+
+        vm.prank(agent);
+        vault.agentPay(owner, target, 10_416_666);
+
+        vm.prank(agent);
+        vm.expectRevert(abi.encodeWithSelector(AgentPolicyVault.ExceedsDailyCap.selector, 1, 0));
+        vault.agentPay(owner, target, 1);
+    }
+
+    /// @notice Refill maths: available tokens equal the floored linear
+    ///         refill, capped at capacity, for arbitrary caps and elapsed
+    ///         times.
+    function testFuzz_BucketRefill(uint256 cap, uint256 elapsed) public {
+        cap = bound(cap, 1, 1e12);
+        elapsed = bound(elapsed, 0, 3 days);
+
+        address fAgent = makeAddr("refillAgent");
+        address[] memory targets = new address[](1);
+        targets[0] = target;
+        vm.prank(owner);
+        vault.registerAgent(fAgent, cap, cap, targets, uint64(block.timestamp) + 30 days);
+
+        // Drain the bucket fully (owner balance is 1,000e6; cap may exceed
+        // it, so top up first).
+        vm.startPrank(owner);
+        for (uint256 i = 0; i < 200; ++i) token.faucet();
+        token.approve(address(vault), 2e12);
+        vault.deposit(2e12);
+        vm.stopPrank();
+
+        vm.prank(fAgent);
+        vault.agentPay(owner, target, cap);
+        assertEq(vault.remainingDailyAllowance(owner, fAgent), 0);
+
+        vm.warp(block.timestamp + elapsed);
+        uint256 expected = elapsed >= 1 days ? cap : (cap * elapsed) / 86_400;
+        if (expected > cap) expected = cap;
+        assertEq(vault.remainingDailyAllowance(owner, fAgent), expected);
+        assertLe(vault.remainingDailyAllowance(owner, fAgent), cap);
     }
 }

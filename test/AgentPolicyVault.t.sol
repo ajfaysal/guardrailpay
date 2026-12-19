@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.33;
 
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -160,14 +160,14 @@ contract AgentPolicyVaultTest is Test {
 
     function test_NormalAgentSpend() public {
         vm.expectEmit(true, true, true, true, address(vault));
-        emit AgentPolicyVault.AgentPaid(owner, agent, target, 10e6, 10e6, START_TS);
+        emit AgentPolicyVault.AgentPaid(owner, agent, target, 10e6, DAILY_CAP - 10e6);
         _pay(agent, owner, target, 10e6);
 
         assertEq(token.balanceOf(target), 10e6);
         assertEq(vault.balances(owner), 1_000e6 - 10e6);
         AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, agent);
-        assertEq(p.spentInWindow, 10e6);
-        assertEq(p.windowStart, START_TS);
+        assertEq(p.bucketTokens, DAILY_CAP - 10e6);
+        assertEq(p.lastRefill, START_TS);
         assertEq(vault.remainingDailyAllowance(owner, agent), DAILY_CAP - 10e6);
     }
 
@@ -251,34 +251,43 @@ contract AgentPolicyVaultTest is Test {
     }
 
     // ------------------------------------------------------------------
-    // Window behaviour
+    // Token-bucket behaviour
     // ------------------------------------------------------------------
 
-    function test_WindowResetAfter24h() public {
+    function test_BucketRefillsAfter24h() public {
         _pay(agent, owner, target, MAX_PER_TX);
         _pay(agent, owner, target, MAX_PER_TX);
-        _pay(agent, owner, target, 50e6); // window exhausted
+        _pay(agent, owner, target, 50e6); // bucket drained
 
         vm.warp(START_TS + 1 days);
-        _pay(agent, owner, target, MAX_PER_TX); // fresh window
+        assertEq(vault.remainingDailyAllowance(owner, agent), DAILY_CAP);
+        _pay(agent, owner, target, MAX_PER_TX);
         AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, agent);
-        assertEq(p.windowStart, START_TS + 1 days);
-        assertEq(p.spentInWindow, MAX_PER_TX);
+        assertEq(p.bucketTokens, DAILY_CAP - MAX_PER_TX);
+        assertEq(p.lastRefill, START_TS + 1 days);
     }
 
-    function test_WindowBoundaryExact() public {
+    function test_BucketContinuousRefill() public {
         _pay(agent, owner, target, MAX_PER_TX);
-        _pay(agent, owner, target, MAX_PER_TX); // 200e6 spent, 50e6 left
+        _pay(agent, owner, target, MAX_PER_TX);
+        _pay(agent, owner, target, 50e6); // bucket drained at START_TS
 
-        vm.warp(START_TS + 1 days - 1); // one second before reset
+        // Half a day later exactly half the cap has refilled.
+        vm.warp(START_TS + 12 hours);
+        assertEq(vault.remainingDailyAllowance(owner, agent), 125e6);
+        _pay(agent, owner, target, MAX_PER_TX);
+        _pay(agent, owner, target, 25e6);
         vm.prank(agent);
-        vm.expectRevert(abi.encodeWithSelector(AgentPolicyVault.ExceedsDailyCap.selector, 50e6 + 1, 50e6));
-        vault.agentPay(owner, target, 50e6 + 1);
+        vm.expectRevert(abi.encodeWithSelector(AgentPolicyVault.ExceedsDailyCap.selector, 1, 0));
+        vault.agentPay(owner, target, 1);
 
-        vm.warp(START_TS + 1 days); // exactly at reset
-        _pay(agent, owner, target, 50e6 + 1); // now allowed (<= per-tx cap? 50e6+1 <= 100e6 yes)
-        AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, agent);
-        assertEq(p.spentInWindow, 50e6 + 1);
+        // One second later: 250e6 * 1 / 86400 = 2,893 base units (floored).
+        vm.warp(START_TS + 12 hours + 1);
+        assertEq(vault.remainingDailyAllowance(owner, agent), 2_893);
+        _pay(agent, owner, target, 2_893);
+        vm.prank(agent);
+        vm.expectRevert(abi.encodeWithSelector(AgentPolicyVault.ExceedsDailyCap.selector, 1, 0));
+        vault.agentPay(owner, target, 1);
     }
 
     function test_RemainingAllowanceAfterLapse() public {
@@ -453,31 +462,38 @@ contract AgentPolicyVaultTest is Test {
         vault.setTargetAllowed(agent, address(0), true);
     }
 
-    function test_ReRegisterPreservesWindowSpend() public {
+    function test_ReRegisterPreservesBucket() public {
         _pay(agent, owner, target, MAX_PER_TX);
-        _pay(agent, owner, target, MAX_PER_TX); // 200e6 spent of 250e6
+        _pay(agent, owner, target, MAX_PER_TX); // 200e6 spent, 50e6 tokens left
 
-        // Owner raises caps mid-window; spend accounting must carry over.
+        // Owner raises caps; the bucket balance must carry over, not refill.
         address[] memory targets = new address[](1);
         targets[0] = target;
         vm.prank(owner);
         vault.registerAgent(agent, 500e6, 300e6, targets, uint64(block.timestamp) + 7 days);
 
         AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, agent);
-        assertEq(p.spentInWindow, 200e6);
-        assertEq(vault.remainingDailyAllowance(owner, agent), 100e6);
+        assertEq(p.bucketTokens, 50e6);
+        assertEq(vault.remainingDailyAllowance(owner, agent), 50e6);
 
-        _pay(agent, owner, target, 100e6);
+        _pay(agent, owner, target, 50e6);
         vm.prank(agent);
         vm.expectRevert(abi.encodeWithSelector(AgentPolicyVault.ExceedsDailyCap.selector, 1, 0));
         vault.agentPay(owner, target, 1);
+
+        // A day later the bucket has refilled to the new, higher capacity.
+        vm.warp(START_TS + 1 days);
+        assertEq(vault.remainingDailyAllowance(owner, agent), 300e6);
+        _pay(agent, owner, target, 300e6);
     }
 
     function test_LowerDailyCapBelowSpentSaturates() public {
         _pay(agent, owner, target, MAX_PER_TX);
-        _pay(agent, owner, target, MAX_PER_TX); // 200e6 spent
+        _pay(agent, owner, target, MAX_PER_TX); // 200e6 spent, 50e6 tokens left
 
-        // Owner lowers the daily cap below what is already spent.
+        // Owner lowers the daily cap below what is already spent: the
+        // spent-equivalent (200e6) counts against the new cap, saturating
+        // the bucket to zero rather than underflowing.
         address[] memory targets = new address[](1);
         targets[0] = target;
         vm.prank(owner);
@@ -493,7 +509,7 @@ contract AgentPolicyVaultTest is Test {
         vm.expectRevert(abi.encodeWithSelector(AgentPolicyVault.ExceedsDailyCap.selector, 1, 0));
         vault.agentPay(owner, target, 1);
 
-        // After the window lapses the lowered cap applies normally.
+        // After a day the lowered cap refills normally.
         vm.warp(START_TS + 1 days);
         assertEq(vault.remainingDailyAllowance(owner, agent), 150e6);
         _pay(agent, owner, target, MAX_PER_TX);
@@ -632,12 +648,12 @@ contract AgentPolicyVaultTest is Test {
             assertEq(vault.balances(owner), balBefore - amount);
             assertEq(token.balanceOf(target), amount);
             AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, fAgent);
-            assertEq(p.spentInWindow, amount);
-            assertLe(p.spentInWindow, dailyCap);
+            assertEq(p.bucketTokens, dailyCap - amount);
+            assertLe(p.bucketTokens, dailyCap);
         }
     }
 
-    function testFuzz_SequentialSpendsNeverExceedDailyCap(uint256 a, uint256 b, uint256 c, uint256 warpSecs) public {
+    function testFuzz_SequentialSpendsRespectBucket(uint256 a, uint256 b, uint256 c, uint256 warpSecs) public {
         a = bound(a, 1, MAX_PER_TX);
         b = bound(b, 1, MAX_PER_TX);
         c = bound(c, 1, MAX_PER_TX);
@@ -650,7 +666,8 @@ contract AgentPolicyVaultTest is Test {
         paid += _tryPay(c);
 
         AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, agent);
-        assertLe(p.spentInWindow, DAILY_CAP);
+        assertLe(p.bucketTokens, DAILY_CAP);
+        assertLe(vault.remainingDailyAllowance(owner, agent), DAILY_CAP);
         assertEq(vault.balances(owner), 1_000e6 - paid);
         assertEq(token.balanceOf(target), paid);
         assertEq(token.balanceOf(address(vault)), vault.balances(owner));
@@ -750,9 +767,10 @@ contract AgentPolicyVaultInvariantTest is Test {
         );
     }
 
-    /// @notice Window spend can never exceed the daily cap.
-    function invariant_DailyCapRespected() public view {
+    /// @notice The bucket can never hold or offer more than its capacity.
+    function invariant_BucketBounded() public view {
         AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, agent);
-        assertLe(p.spentInWindow, p.dailyCap);
+        assertLe(p.bucketTokens, p.dailyCap);
+        assertLe(vault.remainingDailyAllowance(owner, agent), p.dailyCap);
     }
 }
