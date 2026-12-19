@@ -87,11 +87,12 @@ would widen the audit surface for the testnet release.
   targets approved under the old registration — including pending
   activations — do not silently carry over to a re-registration.
 - **Signature check ordering.** In `agentPayWithSignature`, deadline,
-  nonce and signature validity are checked before policy checks, and the
-  nonce is consumed before the payment executes. An invalid signature
-  therefore cannot probe policy state, and a payment that reverts on
-  policy grounds still burns the nonce (the intent cannot be retried
-  after a policy change without re-signing).
+  nonce and signature validity are checked before policy checks, so an
+  invalid signature cannot probe policy state. The nonce increment is
+  written before the payment executes, but an EVM revert rolls back
+  `policy.nonce` atomically along with every other state change: a
+  payment that reverts on policy grounds does **not** burn the nonce,
+  and the same signed intent can be retried after a policy change.
 - **Guardian may equal agent or owner.** Registering the agent itself (or
   the owner) as guardian is permitted; the role is pause-only, so the
   worst case is the agent freezing itself.
@@ -123,6 +124,16 @@ would widen the audit surface for the testnet release.
   signer's own agent policy — one agent's expensive signer cannot grief
   another agent's payments beyond ordinary block gas limits. A signer
   whose validation reverts is treated as an invalid signature.
+- **ERC-1271 malformed return data.** If a contract signer (including an
+  EIP-7702 delegated agent) returns empty data, fewer than 32 bytes, or a
+  value that is not a well-formed `bytes4`, ABI decoding of the result
+  reverts outside the `try/catch` with an empty revert rather than the
+  vault's `InvalidSignature` error. The failure is scoped to that agent's
+  own signed-payment path: no funds move, no state changes persist, and
+  other agents and the direct `agentPay` path are unaffected. UIs and
+  relayers should therefore treat a raw/empty revert on the signed path
+  as a signature-validation failure, not assume every signature failure
+  decodes to `InvalidSignature`.
 - **Blacklist-style tokens.** If the underlying token blacklists the
   vault, an owner, or a target, the affected transfers revert atomically:
   no ledger debit, bucket spend, or nonce consumption is left behind, and
@@ -149,15 +160,17 @@ conditional approval pending them. No ABI-breaking changes were made;
   `test_PendingIncreaseOverwriteResetsTimer`.
 - **F2 — `evm_version = "cancun"`.** The build targets Cancun explicitly.
   Opcode compatibility on chain 46630 was verified at first broadcast:
-  deployment and the full proof sequence (including the transient-storage
-  reentrancy guard on every payment path) executed successfully, so the
+  deployment and the full proof sequence (including the storage-based
+  reentrancy guard (`ReentrancyGuard`) on every payment path) executed
+  successfully, so the
   `shanghai` fallback was not needed. To make the Cancun target buildable
   with OpenZeppelin v5.7, three library pieces that transitively pulled
-  in the Osaka-only `clz` opcode were replaced with local equivalents of
-  identical semantics: the bucket refill uses an exact overflow-safe
+  in the Osaka-only `clz` opcode were replaced with local equivalents:
+  the bucket refill uses an exact overflow-safe
   decomposition instead of `Math.mulDiv`; signature checking uses ECDSA
-  recovery for EOAs plus an ERC-1271 `staticcall` (the same address-signer
-  semantics as `SignatureChecker`); and the EIP-712 domain separator is
+  recovery for EOAs plus an ERC-1271 `staticcall` (equivalent to
+  `SignatureChecker` for well-formed signers — see the malformed-return
+  design limit below); and the EIP-712 domain separator is
   implemented locally with the same cached-separator + fork-rebuild
   behaviour and the same `eip712Domain()` output (fields `0x0f`, name
   `GuardRailPay`, version `1`). Regression tests:

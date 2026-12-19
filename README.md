@@ -161,7 +161,7 @@ matches the vault's holdings. A deposit that delivers zero reverts.
 Deployed and proof-verified onchain. The contracts are compiled for
 `evm_version = "cancun"`; opcode compatibility on chain 46630 was verified
 at first broadcast — deployment, deposits, payments (including the
-transient-storage reentrancy guard), pauses and withdrawals all executed
+storage-based reentrancy guard (`ReentrancyGuard`)), pauses and withdrawals all executed
 successfully, so no `shanghai` fallback was needed.
 
 - Deployer / owner: `0xCCB4b8Bede9F677ad29efF64151A13316425C1C0`
