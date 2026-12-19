@@ -5,6 +5,10 @@ Chain — hard onchain velocity caps, merchant allowlists, and an instant
 kill-switch, so you can automate bills, APIs, and RWA DCA without ever
 risking a wallet drain.**
 
+**Live demo:** https://ajfaysal.github.io/guardrailpay/ — read-only onchain
+proof mode plus a full interactive console (fund, set policy, honest-vs-rogue
+simulator, kill-switch) on Robinhood Chain Testnet.
+
 GuardRailPay is a vault that lets you fund AI agents with USDG while the
 chain itself enforces the rules: per-transaction caps, a rolling velocity
 cap, recipient allowlists, session expiry, timelocked limit increases, and
