@@ -4,9 +4,8 @@ pragma solidity 0.8.33;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
-import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
-import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 
 /// @title AgentPolicyVault
 /// @notice Non-custodial vault that lets an owner fund AI agents under strict,
@@ -36,8 +35,18 @@ import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/Signa
 ///      - No admin, no upgrade path, no cross-owner access. The token
 ///        address is immutable. All fund-moving entry points are
 ///        `nonReentrant` and follow checks-effects-interactions.
-contract AgentPolicyVault is ReentrancyGuard, EIP712 {
+contract AgentPolicyVault is ReentrancyGuard {
     using SafeERC20 for IERC20;
+
+    // EIP-712 domain (implemented locally so the Cancun build pulls in no
+    // post-Cancun library code; separator and `eip712Domain()` semantics
+    // match the standard implementation, including fork rebuilds).
+    bytes32 private constant _EIP712_DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    string private _eip712Name;
+    string private _eip712Version;
+    bytes32 private immutable _domainSeparator;
+    uint256 private immutable _domainChainId;
 
     /// @notice Token-bucket refill period: the bucket refills by `dailyCap`
     ///         over this many seconds (24 hours), continuously.
@@ -169,6 +178,7 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
     error ExceedsPerTxCap(uint256 amount, uint256 cap);
     error ExceedsDailyCap(uint256 amount, uint256 remaining);
     error TargetNotAllowed(address target);
+    error TargetIsVault();
     error NotGuardian(address owner, address caller);
     error NotAuthorized();
     error NoPendingIncrease(address owner, address agent);
@@ -179,9 +189,51 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
     error InvalidNonce(uint256 expected, uint256 provided);
     error SignatureExpired(uint256 deadline, uint256 currentTime);
 
-    constructor(IERC20 token_) EIP712("GuardRailPay", "1") {
+    constructor(IERC20 token_) {
         if (address(token_) == address(0)) revert ZeroAddress();
         token = token_;
+        _eip712Name = "GuardRailPay";
+        _eip712Version = "1";
+        _domainChainId = block.chainid;
+        _domainSeparator = _buildDomainSeparator();
+    }
+
+    function _buildDomainSeparator() private view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                _EIP712_DOMAIN_TYPEHASH,
+                keccak256(bytes(_eip712Name)),
+                keccak256(bytes(_eip712Version)),
+                block.chainid,
+                address(this)
+            )
+        );
+    }
+
+    /// @dev Cached separator, rebuilt if the chain id changes (fork safety).
+    function _domainSeparatorV4() internal view returns (bytes32) {
+        return block.chainid == _domainChainId ? _domainSeparator : _buildDomainSeparator();
+    }
+
+    function _hashTypedDataV4(bytes32 structHash) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19\x01", _domainSeparatorV4(), structHash));
+    }
+
+    /// @notice EIP-712 domain fields (ERC-5267), for signers and tooling.
+    function eip712Domain()
+        public
+        view
+        returns (
+            bytes1 fields,
+            string memory name,
+            string memory version,
+            uint256 chainId,
+            address verifyingContract,
+            bytes32 salt,
+            uint256[] memory extensions
+        )
+    {
+        return (hex"0f", _eip712Name, _eip712Version, block.chainid, address(this), bytes32(0), new uint256[](0));
     }
 
     // ------------------------------------------------------------------
@@ -205,10 +257,10 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
 
     /// @dev Tokens available right now: stored tokens plus refill accrued
     ///      since `lastRefill` at `dailyCap / WINDOW` per second, capped at
-    ///      `dailyCap`. Refill uses `Math.mulDiv` (512-bit intermediate) and
-    ///      floors, so rounding always favours the vault. Spend over any
-    ///      interval of length T is bounded by `dailyCap + dailyCap * T /
-    ///      WINDOW`; there is no fixed boundary to straddle.
+    ///      `dailyCap`. Refill floors, so rounding always favours the vault.
+    ///      Spend over any interval of length T is bounded by `dailyCap +
+    ///      dailyCap * T / WINDOW`; there is no fixed boundary to straddle.
+    /// @dev F5: refill floors at each settlement, so sub-unit accrual is lost rather than rounded up.
     function _available(AgentPolicy storage policy, uint64 nowTs) internal view returns (uint256) {
         uint256 cap = policy.dailyCap;
         if (cap == 0) return 0;
@@ -217,9 +269,21 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
         uint64 elapsed = nowTs - policy.lastRefill;
         // slither-disable-next-line incorrect-equality
         if (elapsed == 0) return tokens;
-        uint256 refill = elapsed >= WINDOW ? cap : Math.mulDiv(cap, elapsed, WINDOW);
+        uint256 refill = elapsed >= WINDOW ? cap : _refill(cap, elapsed);
         uint256 headroom = cap - tokens;
         return tokens + (refill > headroom ? headroom : refill);
+    }
+
+    /// @dev Exact `floor(cap * elapsed / WINDOW)` for `elapsed < WINDOW`,
+    ///      computed by decomposition (`cap = whole * WINDOW + rem`) so no
+    ///      intermediate can overflow for any cap: `whole * elapsed < cap`
+    ///      and `rem * elapsed < WINDOW * WINDOW`. Equivalent to a 512-bit
+    ///      mulDiv for this bounded elapsed range, without pulling in
+    ///      library code that targets newer EVM versions than Cancun.
+    function _refill(uint256 cap, uint64 elapsed) internal pure returns (uint256) {
+        uint256 whole = cap / WINDOW;
+        uint256 rem = cap % WINDOW;
+        return whole * elapsed + (rem * elapsed) / WINDOW;
     }
 
     /// @dev Settle the bucket to `nowTs` (apply accrued refill, clamp to
@@ -316,6 +380,7 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
         if (expiry <= nowTs) revert ExpiryInPast(expiry, nowTs);
         for (uint256 i = 0; i < targets.length; ++i) {
             if (targets[i] == address(0)) revert ZeroAddress();
+            if (targets[i] == address(this)) revert TargetIsVault();
         }
 
         AgentPolicy storage policy = policies[msg.sender][agent];
@@ -360,6 +425,12 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
                 maxPerTx: maxPerTx, dailyCap: dailyCap, expiry: expiry, effectiveAt: effectiveAt, exists: true
             });
             emit IncreaseScheduled(msg.sender, agent, maxPerTx, dailyCap, expiry, effectiveAt);
+        } else if (pendingIncreases[msg.sender][agent].exists) {
+            // A non-increase update supersedes any stale scheduled increase:
+            // executing it later must never resurrect caps the owner has
+            // since lowered or kept.
+            delete pendingIncreases[msg.sender][agent];
+            emit IncreaseCancelled(msg.sender, agent);
         }
 
         if (maxPerTx < policy.maxPerTx) policy.maxPerTx = maxPerTx;
@@ -369,6 +440,8 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
     }
 
     /// @dev Schedule not-yet-allowed targets for timelocked activation.
+    ///      Callers validate targets first (non-zero, never this vault), so a
+    ///      pending target can never be the vault itself.
     function _scheduleTargets(address agent, uint256 epoch, address[] calldata targets, uint64 nowTs) internal {
         for (uint256 i = 0; i < targets.length; ++i) {
             address target = targets[i];
@@ -415,8 +488,10 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
     ///      increase: it is scheduled and becomes effective after
     ///      `INCREASE_DELAY` via `activateTarget`. Disallowing applies
     ///      instantly and also cancels any scheduled addition.
+    /// @dev F6: disallowing a target deletes its pending activation, so a removed target cannot later activate.
     function setTargetAllowed(address agent, address target, bool allowed) external {
         if (target == address(0)) revert ZeroAddress();
+        if (target == address(this)) revert TargetIsVault();
         // slither-disable-next-line incorrect-equality
         if (policies[msg.sender][agent].maxPerTx == 0) revert AgentNotActive(msg.sender, agent);
         uint256 epoch = agentEpoch[msg.sender][agent];
@@ -437,6 +512,7 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
     /// @dev Permissionless. Schedules from before a revocation carry a stale
     ///      epoch and can never activate.
     function activateTarget(address owner, address agent, address target) external {
+        if (target == address(this)) revert TargetIsVault();
         PendingTarget storage pending = pendingTargets[owner][agent][target];
         if (pending.effectiveAt == 0 || pending.epoch != agentEpoch[owner][agent]) {
             revert NoPendingTarget(owner, agent, target);
@@ -526,10 +602,31 @@ contract AgentPolicyVault is ReentrancyGuard, EIP712 {
         AgentPolicy storage policy = policies[owner][agent];
         if (nonce != policy.nonce) revert InvalidNonce(policy.nonce, nonce);
         bytes32 digest = hashPaymentIntent(owner, agent, target, amount, nonce, deadline);
-        if (!SignatureChecker.isValidSignatureNow(agent, digest, signature)) revert InvalidSignature();
+        if (!_isValidSignatureNow(agent, digest, signature)) revert InvalidSignature();
 
         policy.nonce = nonce + 1;
         _pay(owner, agent, target, amount);
+    }
+
+    /// @dev Signature validation for address signers: ECDSA recovery for
+    ///      EOAs, ERC-1271 `isValidSignature` staticcall for contract
+    ///      signers. Implemented locally (instead of a library checker) so
+    ///      the Cancun build pulls in no post-Cancun library code; semantics
+    ///      match the standard address-signer checker exactly.
+    function _isValidSignatureNow(address signer, bytes32 hash, bytes calldata signature)
+        internal
+        view
+        returns (bool)
+    {
+        if (signer.code.length == 0) {
+            (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecoverCalldata(hash, signature);
+            return err == ECDSA.RecoverError.NoError && recovered == signer;
+        }
+        try IERC1271(signer).isValidSignature(hash, signature) returns (bytes4 magic) {
+            return magic == IERC1271.isValidSignature.selector;
+        } catch {
+            return false;
+        }
     }
 
     /// @notice Invalidate all outstanding signed intents for an agent by

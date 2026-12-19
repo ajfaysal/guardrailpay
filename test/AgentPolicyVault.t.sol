@@ -60,6 +60,15 @@ contract ReentrantToken is ERC20 {
 
 /// @notice ERC-20 that skims a 10% fee on every transfer (burned), to prove
 ///         balance-delta deposit accounting keeps the ledger exact.
+/// @dev ERC-1271 signer whose validation always reverts (broken wallet).
+contract Reverting1271Wallet {
+    error WalletBroken();
+
+    function isValidSignature(bytes32, bytes memory) external pure returns (bytes4) {
+        revert WalletBroken();
+    }
+}
+
 contract FeeToken is ERC20 {
     constructor() ERC20("FeeToken", "FEE") {}
 
@@ -101,6 +110,34 @@ contract FullFeeToken is ERC20 {
             return;
         }
         super._update(from, address(0), value);
+    }
+}
+
+/// @notice ERC-20 with a blacklist, modelling a regulated stablecoin that
+///         can freeze specific senders/recipients (e.g. real USDG).
+contract BlacklistToken is ERC20 {
+    error Blacklisted(address account);
+
+    mapping(address account => bool) public blacklisted;
+
+    constructor() ERC20("BlacklistToken", "BLK") {}
+
+    function decimals() public pure override returns (uint8) {
+        return 6;
+    }
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+
+    function setBlacklisted(address account, bool value) external {
+        blacklisted[account] = value;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && blacklisted[from]) revert Blacklisted(from);
+        if (to != address(0) && blacklisted[to]) revert Blacklisted(to);
+        super._update(from, to, value);
     }
 }
 
@@ -355,6 +392,22 @@ contract AgentPolicyVaultTest is Test {
         vm.prank(agent);
         vm.expectRevert(abi.encodeWithSelector(AgentPolicyVault.ExceedsDailyCap.selector, 1, 0));
         vault.agentPay(owner, target, 1);
+    }
+
+    function test_HugeCapRefillNoOverflow() public {
+        // Refill decomposition must stay exact and overflow-free even at
+        // the uint256 ceiling (where cap * elapsed would overflow).
+        address[] memory targets = new address[](1);
+        targets[0] = target;
+        vm.prank(owner);
+        vault.registerAgent(agent2, type(uint256).max, type(uint256).max, targets, uint64(block.timestamp) + 30 days);
+
+        vm.prank(agent2);
+        vault.agentPay(owner, target, 1_000e6); // drains 1,000e6 from a max bucket
+        vm.warp(START_TS + 12 hours);
+        // Half a window refills floor(max / 2), capped by headroom (1,000e6),
+        // so the bucket is full again without any overflow.
+        assertEq(vault.remainingDailyAllowance(owner, agent2), type(uint256).max);
     }
 
     function test_RemainingAllowanceAfterLapse() public {
@@ -883,6 +936,84 @@ contract AgentPolicyVaultTest is Test {
         vault.cancelPendingIncrease(agent);
     }
 
+    function test_StalePendingCancelledOnDecrease() public {
+        address[] memory targets = new address[](1);
+        targets[0] = target;
+        uint64 expiry = START_TS + 7 days;
+
+        // Schedule an increase.
+        vm.prank(owner);
+        vault.registerAgent(agent, 500e6, 1_000e6, targets, expiry);
+        (,, , , bool exists) = vault.pendingIncreases(owner, agent);
+        assertTrue(exists);
+
+        // A later non-increase update (lower per-tx cap, same daily cap and
+        // expiry) must cancel the stale pending increase.
+        vm.expectEmit(true, true, false, true, address(vault));
+        emit AgentPolicyVault.IncreaseCancelled(owner, agent);
+        vm.prank(owner);
+        vault.registerAgent(agent, 90e6, DAILY_CAP, targets, expiry);
+
+        (,, , , exists) = vault.pendingIncreases(owner, agent);
+        assertFalse(exists);
+        AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, agent);
+        assertEq(p.maxPerTx, 90e6);
+        assertEq(p.dailyCap, DAILY_CAP);
+
+        // Executing after the delay cannot resurrect the old scheduled caps.
+        vm.warp(START_TS + 2 days);
+        vm.expectRevert(abi.encodeWithSelector(AgentPolicyVault.NoPendingIncrease.selector, owner, agent));
+        vault.executePendingIncrease(owner, agent);
+        p = vault.getPolicy(owner, agent);
+        assertEq(p.maxPerTx, 90e6);
+        assertEq(p.dailyCap, DAILY_CAP);
+        _pay(agent, owner, target, 90e6);
+        vm.prank(agent);
+        vm.expectRevert(abi.encodeWithSelector(AgentPolicyVault.ExceedsPerTxCap.selector, 91e6, 90e6));
+        vault.agentPay(owner, target, 91e6);
+
+        // Equal-caps updates cancel a stale pending increase too.
+        vm.prank(owner);
+        vault.registerAgent(agent, 500e6, 1_000e6, targets, expiry);
+        (,, , , exists) = vault.pendingIncreases(owner, agent);
+        assertTrue(exists);
+        vm.prank(owner);
+        vault.registerAgent(agent, 90e6, DAILY_CAP, targets, expiry);
+        (,, , , exists) = vault.pendingIncreases(owner, agent);
+        assertFalse(exists);
+    }
+
+    function test_PendingIncreaseOverwriteResetsTimer() public {
+        address[] memory targets = new address[](1);
+        targets[0] = target;
+        uint64 expiry = START_TS + 7 days;
+
+        vm.prank(owner);
+        vault.registerAgent(agent, 500e6, 1_000e6, targets, expiry);
+
+        // Overwriting the pending increase resets its effective time.
+        vm.warp(START_TS + 12 hours);
+        vm.prank(owner);
+        vault.registerAgent(agent, 600e6, 1_100e6, targets, expiry);
+        (uint256 pMax, uint256 pDaily,, uint64 effectiveAt, bool exists) = vault.pendingIncreases(owner, agent);
+        assertTrue(exists);
+        assertEq(pMax, 600e6);
+        assertEq(pDaily, 1_100e6);
+        assertEq(effectiveAt, START_TS + 36 hours);
+
+        vm.warp(START_TS + 1 days);
+        vm.expectRevert(
+            abi.encodeWithSelector(AgentPolicyVault.IncreaseNotReady.selector, START_TS + 36 hours, START_TS + 1 days)
+        );
+        vault.executePendingIncrease(owner, agent);
+
+        vm.warp(START_TS + 36 hours);
+        vault.executePendingIncrease(owner, agent);
+        AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, agent);
+        assertEq(p.maxPerTx, 600e6);
+        assertEq(p.dailyCap, 1_100e6);
+    }
+
     function test_ExpiryExtensionTimelockedWhileLive() public {
         uint64 oldExpiry = START_TS + 7 days;
         address[] memory targets = new address[](1);
@@ -995,6 +1126,48 @@ contract AgentPolicyVaultTest is Test {
         vault.setTargetAllowed(agent2, target, false);
     }
 
+    function test_RegisterVaultAsTargetReverts() public {
+        address[] memory targets = new address[](1);
+        targets[0] = address(vault);
+
+        // Brand-new agent: the vault can never be an allowlisted target.
+        vm.prank(owner);
+        vm.expectRevert(AgentPolicyVault.TargetIsVault.selector);
+        vault.registerAgent(agent2, MAX_PER_TX, DAILY_CAP, targets, uint64(block.timestamp) + 7 days);
+        assertEq(vault.getPolicy(owner, agent2).maxPerTx, 0);
+
+        // Existing agent: mixed target list reverts and changes nothing.
+        address[] memory mixed = new address[](2);
+        mixed[0] = target2;
+        mixed[1] = address(vault);
+        vm.prank(owner);
+        vm.expectRevert(AgentPolicyVault.TargetIsVault.selector);
+        vault.registerAgent(agent, MAX_PER_TX, DAILY_CAP, mixed, uint64(block.timestamp) + 7 days);
+        assertTrue(vault.isTargetAllowed(owner, agent, target));
+        assertFalse(vault.isTargetAllowed(owner, agent, target2));
+        (uint64 effectiveAt,) = vault.pendingTargets(owner, agent, target2);
+        assertEq(effectiveAt, 0);
+    }
+
+    function test_SetTargetAllowedVaultReverts() public {
+        vm.prank(owner);
+        vm.expectRevert(AgentPolicyVault.TargetIsVault.selector);
+        vault.setTargetAllowed(agent, address(vault), true);
+
+        vm.prank(owner);
+        vm.expectRevert(AgentPolicyVault.TargetIsVault.selector);
+        vault.setTargetAllowed(agent, address(vault), false);
+
+        assertFalse(vault.isTargetAllowed(owner, agent, address(vault)));
+        (uint64 effectiveAt,) = vault.pendingTargets(owner, agent, address(vault));
+        assertEq(effectiveAt, 0);
+    }
+
+    function test_ActivateVaultTargetReverts() public {
+        vm.expectRevert(AgentPolicyVault.TargetIsVault.selector);
+        vault.activateTarget(owner, agent, address(vault));
+    }
+
     function test_TooManyTargetsReverts() public {
         address[] memory targets = new address[](65);
         for (uint256 i = 0; i < 65; ++i) targets[i] = target;
@@ -1075,6 +1248,93 @@ contract AgentPolicyVaultTest is Test {
     }
 
     // ------------------------------------------------------------------
+    // Blacklist token behaviour (regulated stablecoin freeze)
+    // ------------------------------------------------------------------
+
+    function _blacklistVault() internal returns (BlacklistToken blk, AgentPolicyVault blkVault) {
+        blk = new BlacklistToken();
+        blkVault = new AgentPolicyVault(blk);
+        blk.mint(owner, 1_000e6);
+        vm.startPrank(owner);
+        blk.approve(address(blkVault), 1_000e6);
+        blkVault.deposit(1_000e6);
+        address[] memory targets = new address[](1);
+        targets[0] = target;
+        blkVault.registerAgent(agent, MAX_PER_TX, DAILY_CAP, targets, uint64(block.timestamp) + 7 days);
+        vm.stopPrank();
+    }
+
+    function test_BlacklistedTargetPaymentRevertsCleanly() public {
+        (BlacklistToken blk, AgentPolicyVault blkVault) = _blacklistVault();
+        blk.setBlacklisted(target, true);
+
+        AgentPolicyVault.AgentPolicy memory before = blkVault.getPolicy(owner, agent);
+        vm.prank(agent);
+        vm.expectRevert(abi.encodeWithSelector(BlacklistToken.Blacklisted.selector, target));
+        blkVault.agentPay(owner, target, 10e6);
+
+        // The revert is atomic: ledger, bucket and holdings are untouched.
+        assertEq(blkVault.balances(owner), 1_000e6);
+        assertEq(blk.balanceOf(address(blkVault)), 1_000e6);
+        assertEq(blk.balanceOf(target), 0);
+        AgentPolicyVault.AgentPolicy memory afterP = blkVault.getPolicy(owner, agent);
+        assertEq(afterP.bucketTokens, before.bucketTokens);
+        assertEq(afterP.lastRefill, before.lastRefill);
+
+        // Owner actions that do not pay the blacklisted target still work.
+        vm.prank(owner);
+        blkVault.withdraw(400e6);
+        assertEq(blkVault.balances(owner), 600e6);
+        assertEq(blk.balanceOf(owner), 400e6);
+
+        // Once unblacklisted, payments flow again.
+        blk.setBlacklisted(target, false);
+        vm.prank(agent);
+        blkVault.agentPay(owner, target, 10e6);
+        assertEq(blk.balanceOf(target), 10e6);
+    }
+
+    function test_BlacklistedOwnerDepositWithdrawRevertCleanly() public {
+        (BlacklistToken blk, AgentPolicyVault blkVault) = _blacklistVault();
+        blk.mint(owner, 100e6);
+        blk.setBlacklisted(owner, true);
+
+        // Deposits from a blacklisted owner revert with no credit.
+        vm.startPrank(owner);
+        blk.approve(address(blkVault), 100e6);
+        vm.expectRevert(abi.encodeWithSelector(BlacklistToken.Blacklisted.selector, owner));
+        blkVault.deposit(100e6);
+        vm.stopPrank();
+        assertEq(blkVault.balances(owner), 1_000e6);
+        assertEq(blk.balanceOf(address(blkVault)), 1_000e6);
+
+        // Withdrawals to a blacklisted owner revert with no debit.
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(BlacklistToken.Blacklisted.selector, owner));
+        blkVault.withdraw(100e6);
+        assertEq(blkVault.balances(owner), 1_000e6);
+        assertEq(blk.balanceOf(address(blkVault)), 1_000e6);
+
+        // Non-token owner actions still work; agent payments out of the
+        // vault's holdings are unaffected by the owner's blacklist status
+        // (the token sees the vault as sender).
+        vm.prank(owner);
+        blkVault.emergencyPause();
+        vm.prank(owner);
+        blkVault.unpause();
+        vm.prank(agent);
+        blkVault.agentPay(owner, target, 10e6);
+        assertEq(blk.balanceOf(target), 10e6);
+
+        // After unblacklisting, the owner can withdraw normally.
+        blk.setBlacklisted(owner, false);
+        vm.prank(owner);
+        blkVault.withdraw(990e6);
+        assertEq(blkVault.balances(owner), 0);
+        assertEq(blk.balanceOf(owner), 100e6 + 990e6);
+    }
+
+    // ------------------------------------------------------------------
     // EIP-712 signed payments
     // ------------------------------------------------------------------
 
@@ -1100,6 +1360,53 @@ contract AgentPolicyVaultTest is Test {
         targets[0] = target;
         vm.prank(owner);
         vault.registerAgent(signerAgent, MAX_PER_TX, DAILY_CAP, targets, uint64(block.timestamp) + 7 days);
+    }
+
+    function test_Reverting1271SignerRejectedCleanly() public {
+        Reverting1271Wallet broken = new Reverting1271Wallet();
+        address[] memory targets = new address[](1);
+        targets[0] = target;
+        vm.startPrank(owner);
+        token.approve(address(vault), type(uint256).max);
+        vault.deposit(1_000e6);
+        vault.registerAgent(address(broken), 25e6, 100e6, targets, uint64(block.timestamp) + 7 days);
+        vm.stopPrank();
+
+        // The signer's revert must surface as InvalidSignature, never as
+        // the wallet's own error, and must not consume the nonce.
+        uint256 ownerBalBefore = vault.balances(owner);
+        uint256 targetBalBefore = token.balanceOf(target);
+        vm.expectRevert(AgentPolicyVault.InvalidSignature.selector);
+        vault.agentPayWithSignature(owner, address(broken), target, 10e6, 0, block.timestamp + 1 hours, hex"1234");
+        assertEq(vault.getPolicy(owner, address(broken)).nonce, 0);
+        assertEq(vault.balances(owner), ownerBalBefore);
+        assertEq(token.balanceOf(target), targetBalBefore);
+    }
+
+    function test_EIP712DomainAndForkRebuild() public {
+        (bytes1 fields, string memory name, string memory version, uint256 chainId, address verifying,,) =
+            vault.eip712Domain();
+        assertEq(fields, hex"0f");
+        assertEq(name, "GuardRailPay");
+        assertEq(version, "1");
+        assertEq(chainId, block.chainid);
+        assertEq(verifying, address(vault));
+
+        address signerAgent = _registerSignerAgent();
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 digestBefore = vault.hashPaymentIntent(owner, signerAgent, target, 10e6, 0, deadline);
+
+        // After a chain-id change the separator rebuilds: digests change,
+        // the domain reports the new chain, and fresh signatures verify.
+        vm.chainId(46_630);
+        bytes32 digestAfter = vault.hashPaymentIntent(owner, signerAgent, target, 10e6, 0, deadline);
+        assertTrue(digestAfter != digestBefore);
+        (,, , uint256 chainIdAfter,,,) = vault.eip712Domain();
+        assertEq(chainIdAfter, 46_630);
+
+        bytes memory sig = _signIntent(owner, signerAgent, target, 10e6, 0, deadline, AGENT_PK);
+        vault.agentPayWithSignature(owner, signerAgent, target, 10e6, 0, deadline, sig);
+        assertEq(token.balanceOf(target), 10e6);
     }
 
     function test_SignedPaymentViaRelayer() public {
@@ -1359,25 +1666,72 @@ contract AgentPolicyVaultTest is Test {
     }
 }
 
-/// @notice Invariant handler: random deposits, withdrawals, payments and time
-///         warps for a single owner/agent pair.
+/// @notice Invariant handler: random deposits, withdrawals, payments (direct
+///         and EIP-712 signed), cap changes, revoke/re-register cycles,
+///         guardian pauses and time warps for a single owner/agent pair.
+///         Every successful payment is recorded with its timestamp, and the
+///         daily-cap timeline is recorded alongside, so the rolling-window
+///         velocity bound can be asserted over the full payment history.
 contract VaultHandler is Test {
     MockUSDG internal token;
     AgentPolicyVault internal vault;
     address internal owner;
     address internal agent;
     address internal target;
+    uint256 internal agentPk;
 
     uint256 public ghostDeposited;
     uint256 public ghostWithdrawn;
     uint256 public ghostPaid;
 
-    constructor(MockUSDG token_, AgentPolicyVault vault_, address owner_, address agent_, address target_) {
+    uint256[] public paymentTimestamps;
+    uint256[] public paymentAmounts;
+    uint256[] public paymentSeqs;
+    uint256[] public capTimestamps;
+    uint256[] public capValues;
+    uint256[] public capSeqs;
+    uint256 internal seqCounter;
+
+    constructor(
+        MockUSDG token_,
+        AgentPolicyVault vault_,
+        address owner_,
+        address agent_,
+        address target_,
+        uint256 agentPk_
+    ) {
         token = token_;
         vault = vault_;
         owner = owner_;
         agent = agent_;
         target = target_;
+        agentPk = agentPk_;
+        _recordCap();
+    }
+
+    function paymentCount() external view returns (uint256) {
+        return paymentTimestamps.length;
+    }
+
+    function capPointCount() external view returns (uint256) {
+        return capTimestamps.length;
+    }
+
+    function _recordPayment(uint256 amount) internal {
+        paymentTimestamps.push(block.timestamp);
+        paymentAmounts.push(amount);
+        paymentSeqs.push(++seqCounter);
+        ghostPaid += amount;
+    }
+
+    function _recordCap() internal {
+        uint256 cap = vault.getPolicy(owner, agent).dailyCap;
+        uint256 n = capValues.length;
+        if (n == 0 || capValues[n - 1] != cap) {
+            capTimestamps.push(block.timestamp);
+            capValues.push(cap);
+            capSeqs.push(++seqCounter);
+        }
     }
 
     function deposit(uint256 amount) external {
@@ -1403,7 +1757,20 @@ contract VaultHandler is Test {
         amount = bound(amount, 1, 200e6);
         vm.prank(agent);
         try vault.agentPay(owner, target, amount) {
-            ghostPaid += amount;
+            _recordPayment(amount);
+        } catch {}
+    }
+
+    /// @notice Signed payment via a relayer (this handler), recording the
+    ///         payment exactly like a direct one when it succeeds.
+    function paySigned(uint256 amount) external {
+        amount = bound(amount, 1, 200e6);
+        AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, agent);
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 digest = vault.hashPaymentIntent(owner, agent, target, amount, p.nonce, deadline);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(agentPk, digest);
+        try vault.agentPayWithSignature(owner, agent, target, amount, p.nonce, deadline, abi.encodePacked(r, s, v)) {
+            _recordPayment(amount);
         } catch {}
     }
 
@@ -1420,6 +1787,7 @@ contract VaultHandler is Test {
         targets[0] = target;
         vm.prank(owner);
         vault.registerAgent(agent, maxPerTx, dailyCap, targets, uint64(block.timestamp) + 365 days);
+        _recordCap();
     }
 
     /// @notice Raise caps (schedules a timelocked increase).
@@ -1431,11 +1799,37 @@ contract VaultHandler is Test {
         targets[0] = target;
         vm.prank(owner);
         vault.registerAgent(agent, maxPerTx, dailyCap, targets, uint64(block.timestamp) + 365 days);
+        _recordCap();
     }
 
     /// @notice Execute a matured increase if one is pending.
     function executeIncrease() external {
         try vault.executePendingIncrease(owner, agent) {} catch {}
+        _recordCap();
+    }
+
+    /// @notice Revoke the agent (epoch + nonce bump; bucket persists).
+    function revoke() external {
+        vm.prank(owner);
+        vault.revokeAgent(agent);
+        _recordCap();
+    }
+
+    /// @notice Re-register after a revoke at the current caps; the target is
+    ///         re-scheduled under the new epoch.
+    function reregister() external {
+        AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, agent);
+        if (p.maxPerTx == 0) return;
+        address[] memory targets = new address[](1);
+        targets[0] = target;
+        vm.prank(owner);
+        vault.registerAgent(agent, p.maxPerTx, p.dailyCap, targets, uint64(block.timestamp) + 365 days);
+        _recordCap();
+    }
+
+    /// @notice Activate the re-scheduled target once its delay has passed.
+    function activateTarget() external {
+        try vault.activateTarget(owner, agent, target) {} catch {}
     }
 
     /// @notice Guardian pause / owner unpause interleavings.
@@ -1457,11 +1851,13 @@ contract AgentPolicyVaultInvariantTest is Test {
     VaultHandler internal handler;
 
     address internal owner = makeAddr("invOwner");
-    address internal agent = makeAddr("invAgent");
+    uint256 internal constant INV_AGENT_PK = 0xB0B;
+    address internal agent;
     address internal target = makeAddr("invTarget");
 
     function setUp() public {
         vm.warp(1_700_000_000);
+        agent = vm.addr(INV_AGENT_PK);
         token = new MockUSDG();
         vault = new AgentPolicyVault(token);
 
@@ -1470,7 +1866,7 @@ contract AgentPolicyVaultInvariantTest is Test {
         vm.prank(owner);
         vault.registerAgent(agent, 100e6, 250e6, targets, uint64(block.timestamp) + 365 days);
 
-        handler = new VaultHandler(token, vault, owner, agent, target);
+        handler = new VaultHandler(token, vault, owner, agent, target, INV_AGENT_PK);
         targetContract(address(handler));
     }
 
@@ -1496,6 +1892,67 @@ contract AgentPolicyVaultInvariantTest is Test {
         AgentPolicyVault.AgentPolicy memory p = vault.getPolicy(owner, agent);
         assertLe(p.maxPerTx, 500e6);
         assertLe(p.dailyCap, 1_000e6);
+    }
+
+    /// @notice Regression for the shrunk counterexample found under
+    ///         coverage: pay 2 units, then lower the daily cap to 1 at the
+    ///         same timestamp. The payment's window bound must use the cap
+    ///         in effect when it executed (250e6), not the later cap.
+    function test_RollingBoundSameTimestampCapLower() public {
+        handler.deposit(509);
+        handler.paySigned(2);
+        handler.lowerCaps(0, 0);
+        assertEq(handler.paymentCount(), 1);
+        assertEq(vault.getPolicy(owner, agent).dailyCap, 1);
+        invariant_RollingWindowVelocityBound();
+    }
+
+    /// @notice Headline velocity proof: over every payment-anchored window
+    ///         [t_i, t_j] of the recorded history (direct and signed
+    ///         payments, across cap changes and revoke/re-register cycles),
+    ///         total spend is bounded by the token-bucket envelope
+    ///         `maxCapInWindow + maxCapInWindow * (t_j - t_i) / 86400`,
+    ///         where maxCapInWindow is the largest daily cap in effect at
+    ///         any point of the window. Payment-anchored windows suffice:
+    ///         any window's spend is a sum over a payment subsequence, and
+    ///         anchoring to its first/last payments only tightens the bound.
+    function invariant_RollingWindowVelocityBound() public view {
+        uint256 n = handler.paymentCount();
+        if (n == 0) return;
+        uint256 capPoints = handler.capPointCount();
+
+        uint256[] memory prefix = new uint256[](n + 1);
+        for (uint256 i = 0; i < n; ++i) {
+            prefix[i + 1] = prefix[i] + handler.paymentAmounts(i);
+        }
+
+        for (uint256 i = 0; i < n; ++i) {
+            uint256 t0 = handler.paymentTimestamps(i);
+            uint256 seqI = handler.paymentSeqs(i);
+            // Cap in effect when payment i executed (latest cap point with
+            // sequence before it), then fold in cap changes that took
+            // effect before each window-ending payment. Sequence order
+            // matters: a cap lowered at the same timestamp *after* a
+            // payment must not shrink that payment's window bound.
+            uint256 maxCap = 0;
+            uint256 k = 0;
+            while (k < capPoints && handler.capSeqs(k) < seqI) {
+                maxCap = handler.capValues(k);
+                ++k;
+            }
+            for (uint256 j = i; j < n; ++j) {
+                uint256 t1 = handler.paymentTimestamps(j);
+                uint256 seqJ = handler.paymentSeqs(j);
+                while (k < capPoints && handler.capSeqs(k) < seqJ) {
+                    uint256 cap = handler.capValues(k);
+                    if (cap > maxCap) maxCap = cap;
+                    ++k;
+                }
+                uint256 spent = prefix[j + 1] - prefix[i];
+                uint256 boundAmt = maxCap + (maxCap * (t1 - t0)) / 86_400;
+                assertLe(spent, boundAmt);
+            }
+        }
     }
 }
 
