@@ -5,10 +5,14 @@ import {
   formatUnits,
   parseUnits,
   decodeErrorResult,
+  decodeFunctionResult,
+  encodeFunctionData,
+  encodeAbiParameters,
+  keccak256,
   type Address,
   type Hex,
 } from 'viem';
-import { vaultAbi } from './abi';
+import { vaultAbi, mockUsdgAbi } from './abi';
 
 export const robinhoodTestnet = defineChain({
   id: 46630,
@@ -21,9 +25,11 @@ export const robinhoodTestnet = defineChain({
   testnet: true,
 });
 
+export const RPC_URL = 'https://rpc.testnet.chain.robinhood.com';
+
 export const publicClient = createPublicClient({
   chain: robinhoodTestnet,
-  transport: http('https://rpc.testnet.chain.robinhood.com'),
+  transport: http(RPC_URL),
 });
 
 export const VAULT: Address = '0xe3f579afe00fc3ecb5d1d86f190b22dc260335e4';
@@ -35,6 +41,8 @@ export const RWA_DCA: Address = '0x3333333333333333333333333333333333333333';
 export const STRANGER: Address = '0x9999999999999999999999999999999999999999';
 export const EXPLORER = 'https://explorer.testnet.chain.robinhood.com';
 export const REPO_URL = 'https://github.com/ajfaysal/guardrailpay';
+export const SECURITY_URL = `${REPO_URL}/blob/main/SECURITY.md`;
+export const LICENSE_URL = `${REPO_URL}/blob/main/LICENSE`;
 
 export const DECIMALS = 6;
 
@@ -77,10 +85,6 @@ export function fmtDate(unixSeconds: bigint | number): string {
   });
 }
 
-export function nowTime(): string {
-  return new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' });
-}
-
 export function parseUsdg(v: string): bigint {
   const cleaned = v.trim() === '' ? '0' : v.trim();
   return parseUnits(cleaned, DECIMALS);
@@ -111,35 +115,6 @@ export const VIOLATIONS = [
   'ExceedsDailyCap',
   'InsufficientBalance',
 ] as const;
-
-export function violationCopy(code: number, amount?: bigint, cap?: bigint): string {
-  switch (VIOLATIONS[code]) {
-    case 'None':
-      return 'Policy check passed — this payment is allowed.';
-    case 'OwnerPaused':
-      return 'Blocked: the vault is frozen by the owner (kill-switch active).';
-    case 'AgentNotActive':
-      return 'Blocked: this agent has no active policy (never registered or revoked).';
-    case 'SessionExpired':
-      return 'Blocked: the agent session has expired.';
-    case 'ZeroAmount':
-      return 'Blocked: amount must be greater than zero.';
-    case 'ZeroTarget':
-      return 'Blocked: target address is empty.';
-    case 'ExceedsPerTxCap':
-      return amount !== undefined && cap !== undefined
-        ? `Blocked: $${fmt(amount)} exceeds the $${fmt(cap)} per-transaction cap.`
-        : 'Blocked: amount exceeds the per-transaction cap.';
-    case 'TargetNotAllowed':
-      return 'Blocked: this recipient is not on the agent allowlist.';
-    case 'ExceedsDailyCap':
-      return 'Blocked: amount exceeds the remaining rolling 24h allowance.';
-    case 'InsufficientBalance':
-      return 'Blocked: vault balance is too low for this payment.';
-    default:
-      return 'Blocked by policy.';
-  }
-}
 
 export interface DecodedError {
   name: string;
@@ -209,8 +184,6 @@ function errorCopy(name: string, args: readonly unknown[]): string {
 
 /** Decode a revert from any thrown viem error; handles raw/empty reverts (N1). */
 export function decodeRevert(err: unknown): DecodedError {
-  const e = err as { data?: Hex; cause?: unknown; message?: string; walk?: (fn: (x: unknown) => boolean) => unknown };
-  // viem nests revert data in cause chains; walk them.
   const seen = new Set<unknown>();
   let cur: unknown = err;
   while (cur && typeof cur === 'object' && !seen.has(cur)) {
@@ -226,7 +199,6 @@ export function decodeRevert(err: unknown): DecodedError {
     }
     cur = (cur as { cause?: unknown }).cause;
   }
-  void e;
   return {
     name: 'RawRevert',
     copy: 'Blocked: the transaction reverted without a decodable reason (treated as a validation failure — no funds moved).',
@@ -274,12 +246,95 @@ export const PROOF_TXS = [
   },
 ] as const;
 
-/* ---------------- wallet: EIP-6963 discovery + chain management ---------------- */
+/* ---------------- vault state reading ---------------- */
+
+export interface PolicyState {
+  maxPerTx: bigint;
+  dailyCap: bigint;
+  bucketTokens: bigint;
+  nonce: bigint;
+  lastRefill: bigint;
+  expiry: bigint;
+  active: boolean;
+}
+
+export interface PendingIncreaseState {
+  maxPerTx: bigint;
+  dailyCap: bigint;
+  expiry: bigint;
+  effectiveAt: bigint;
+  exists: boolean;
+}
+
+export interface VaultState {
+  block?: bigint;
+  vaultBalance?: bigint;
+  walletBalance?: bigint;
+  ownerEth?: bigint;
+  agentEth?: bigint;
+  paused?: boolean;
+  guardian?: Address;
+  policy?: PolicyState;
+  pending?: PendingIncreaseState;
+  remaining?: bigint;
+  cloudAllowed?: boolean;
+  rwaAllowed?: boolean;
+}
+
+const ZERO_ADDR = '0x0000000000000000000000000000000000000000' as Address;
+
+/** Read the full live state for an (owner, agent) pair from Chain 46630. */
+export async function readVaultState(owner: Address, agent: Address): Promise<VaultState> {
+  const [block, vaultBalance, walletBalance, ownerEth, agentEth, paused, guardian, pol, pending, remaining, cloudAllowed, rwaAllowed] =
+    await Promise.all([
+      publicClient.getBlockNumber(),
+      publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'balances', args: [owner] }) as Promise<bigint>,
+      publicClient.readContract({ address: MOCK_USDG, abi: mockUsdgAbi, functionName: 'balanceOf', args: [owner] }) as Promise<bigint>,
+      publicClient.getBalance({ address: owner }),
+      publicClient.getBalance({ address: agent }),
+      publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'paused', args: [owner] }) as Promise<boolean>,
+      publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'guardians', args: [owner] }) as Promise<Address>,
+      publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'policies', args: [owner, agent] }) as Promise<
+        readonly [bigint, bigint, bigint, bigint, bigint, bigint, boolean]
+      >,
+      publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'pendingIncreases', args: [owner, agent] }) as Promise<
+        readonly [bigint, bigint, bigint, bigint, boolean]
+      >,
+      publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'remainingDailyAllowance', args: [owner, agent] }) as Promise<bigint>,
+      publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'isTargetAllowed', args: [owner, agent, CLOUD_API] }) as Promise<boolean>,
+      publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'isTargetAllowed', args: [owner, agent, RWA_DCA] }) as Promise<boolean>,
+    ]);
+  return {
+    block,
+    vaultBalance,
+    walletBalance,
+    ownerEth,
+    agentEth,
+    paused,
+    guardian: guardian === ZERO_ADDR ? undefined : guardian,
+    policy: {
+      maxPerTx: pol[0],
+      dailyCap: pol[1],
+      bucketTokens: pol[2],
+      nonce: pol[3],
+      lastRefill: pol[4],
+      expiry: pol[5],
+      active: pol[6],
+    },
+    pending: { maxPerTx: pending[0], dailyCap: pending[1], expiry: pending[2], effectiveAt: pending[3], exists: pending[4] },
+    remaining,
+    cloudAllowed,
+    rwaAllowed,
+  };
+}
+
+/* ---------------- wallet: chain management ---------------- */
 
 export interface Eip1193Provider {
   request: (args: { method: string; params?: unknown }) => Promise<unknown>;
   on?: (event: string, handler: (...args: never[]) => void) => void;
   removeListener?: (event: string, handler: (...args: never[]) => void) => void;
+  disconnect?: () => Promise<void> | void;
 }
 
 export interface DiscoveredWallet {
@@ -296,14 +351,20 @@ export const ADD_CHAIN_PARAMS = {
   chainId: CHAIN_ID_HEX,
   chainName: 'Robinhood Chain Testnet',
   nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
-  rpcUrls: ['https://rpc.testnet.chain.robinhood.com'],
-  blockExplorerUrls: ['https://explorer.testnet.chain.robinhood.com'],
+  rpcUrls: [RPC_URL],
+  blockExplorerUrls: [EXPLORER],
 } as const;
 
 export const DAPP_URL = 'https://ajfaysal.github.io/guardrailpay/';
-export const METAMASK_DEEP_LINK = 'https://metamask.app.link/dapp/ajfaysal.github.io/guardrailpay/';
-export const COINBASE_DEEP_LINK =
-  'https://go.cb-w.com/dapp?cb_url=https%3A%2F%2Fajfaysal.github.io%2Fguardrailpay%2F';
+
+export const MOBILE_DEEP_LINKS = [
+  { name: 'MetaMask', url: 'https://metamask.app.link/dapp/ajfaysal.github.io/guardrailpay/' },
+  { name: 'Coinbase Wallet', url: 'https://go.cb-w.com/dapp?cb_url=https%3A%2F%2Fajfaysal.github.io%2Fguardrailpay%2F' },
+  { name: 'Trust Wallet', url: 'https://link.trustwallet.com/open_url?coin_id=60&url=https%3A%2F%2Fajfaysal.github.io%2Fguardrailpay%2F' },
+  { name: 'OKX Wallet', url: 'https://www.okx.com/download?deeplink=okx%3A%2F%2Fwallet%2Fdapp%2Furl%3FdappUrl%3Dhttps%253A%252F%252Fajfaysal.github.io%252Fguardrailpay%252F' },
+  { name: 'Phantom', url: 'https://phantom.app/ul/browse/https%3A%2F%2Fajfaysal.github.io%2Fguardrailpay%2F?ref=https%3A%2F%2Fajfaysal.github.io' },
+  { name: 'Rainbow', url: 'https://rnbwapp.com/dapp?url=https%3A%2F%2Fajfaysal.github.io%2Fguardrailpay%2F' },
+] as const;
 
 function errorCode(err: unknown): number | undefined {
   const e = err as { code?: number; cause?: { code?: number }; data?: { code?: number } };
@@ -364,7 +425,7 @@ export async function ensureRobinhoodChain(provider: Eip1193Provider): Promise<v
   });
 }
 
-/* ---------------- wallet-free live RPC simulation ---------------- */
+/* ---------------- live RPC simulation (incl. frozen state override) ---------------- */
 
 export interface RailCheck {
   label: string;
@@ -381,27 +442,40 @@ export interface SimulationResult {
   raw: boolean;
   rails: RailCheck[];
   checkedAtBlock: bigint;
+  frozenOverride: boolean;
 }
+
+/** Storage slot of `paused[owner]` (mapping at slot 3 in AgentPolicyVault). */
+export function pausedSlot(owner: Address): Hex {
+  return keccak256(encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }], [owner, 3n]));
+}
+
+const TRUE_WORD: Hex = '0x0000000000000000000000000000000000000000000000000000000000000001';
 
 /**
  * Live read-only simulation of an agent payment against Chain 46630:
  * checkPolicy for the violation code, eth_call for the true revert payload,
  * plus a per-rail checklist from live reads. Never broadcasts.
+ * With `frozenOverride`, the kill-switch is flipped inside the eth_call via a
+ * storage state override, so the real contract code executes the frozen path
+ * (the demo vault itself is not frozen — labelled honestly in the UI).
  */
 export async function simulatePayment(
   owner: Address,
   agent: Address,
   target: Address,
   amount: bigint,
+  opts?: { frozenOverride?: boolean },
 ): Promise<SimulationResult> {
-  const { encodeFunctionData } = await import('viem');
-  const [check, paused, pol, remaining, allowedTarget, balance, block] = await Promise.all([
-    publicClient.readContract({
-      address: VAULT,
-      abi: vaultAbi,
-      functionName: 'checkPolicy',
-      args: [owner, agent, target, amount],
-    }) as Promise<readonly [boolean, number]>,
+  const frozenOverride = Boolean(opts?.frozenOverride);
+  const stateOverride = frozenOverride
+    ? [{ address: VAULT, stateDiff: [{ slot: pausedSlot(owner), value: TRUE_WORD }] }]
+    : undefined;
+
+  const checkData = encodeFunctionData({ abi: vaultAbi, functionName: 'checkPolicy', args: [owner, agent, target, amount] });
+
+  const [checkRaw, pausedLive, pol, remaining, allowedTarget, balance, block] = await Promise.all([
+    publicClient.call({ account: agent, to: VAULT, data: checkData, stateOverride }),
     publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'paused', args: [owner] }) as Promise<boolean>,
     publicClient.readContract({ address: VAULT, abi: vaultAbi, functionName: 'policies', args: [owner, agent] }) as Promise<
       readonly [bigint, bigint, bigint, bigint, bigint, bigint, boolean]
@@ -422,20 +496,25 @@ export async function simulatePayment(
     publicClient.getBlockNumber(),
   ]);
 
-  const [ok, violationRaw] = check;
+  const [ok, violationRaw] = decodeFunctionResult({
+    abi: vaultAbi,
+    functionName: 'checkPolicy',
+    data: checkRaw.data ?? '0x',
+  }) as readonly [boolean, number];
   const violation = Number(violationRaw);
   const maxPerTx = pol[0];
   const dailyCap = pol[1];
   const expiry = pol[5];
   const active = pol[6];
   const nowSec = BigInt(Math.floor(Date.now() / 1000));
+  const paused = frozenOverride ? true : pausedLive;
 
   // eth_call the real payment to capture the exact revert payload.
   let decoded: DecodedError = { name: 'None', copy: 'Policy check passed — this payment is allowed.', raw: false };
   let callOk = false;
   try {
     const data = encodeFunctionData({ abi: vaultAbi, functionName: 'agentPay', args: [owner, target, amount] });
-    await publicClient.call({ account: agent, to: VAULT, data });
+    await publicClient.call({ account: agent, to: VAULT, data, stateOverride });
     callOk = true;
   } catch (e) {
     decoded = decodeRevert(e);
@@ -445,7 +524,7 @@ export async function simulatePayment(
     {
       label: 'Kill-switch',
       pass: !paused,
-      detail: paused ? 'Vault is frozen by the owner' : 'Vault is not frozen',
+      detail: paused ? (frozenOverride ? 'Frozen (simulated)' : 'Vault is frozen by the owner') : 'Vault is not frozen',
     },
     {
       label: 'Agent session',
@@ -480,9 +559,10 @@ export async function simulatePayment(
     violation,
     violationName: VIOLATIONS[violation] ?? 'Unknown',
     errorName: finalOk ? 'None' : decoded.name,
-    copy: finalOk ? 'Allowed — every guardrail passes. Connect a wallet to broadcast this payment.' : decoded.copy,
+    copy: finalOk ? 'Allowed — every guardrail passes.' : decoded.copy,
     raw: decoded.raw,
     rails,
     checkedAtBlock: block,
+    frozenOverride,
   };
 }
