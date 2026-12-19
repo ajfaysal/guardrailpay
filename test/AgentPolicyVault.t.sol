@@ -473,6 +473,32 @@ contract AgentPolicyVaultTest is Test {
         vault.agentPay(owner, target, 1);
     }
 
+    function test_LowerDailyCapBelowSpentSaturates() public {
+        _pay(agent, owner, target, MAX_PER_TX);
+        _pay(agent, owner, target, MAX_PER_TX); // 200e6 spent
+
+        // Owner lowers the daily cap below what is already spent.
+        address[] memory targets = new address[](1);
+        targets[0] = target;
+        vm.prank(owner);
+        vault.registerAgent(agent, MAX_PER_TX, 150e6, targets, uint64(block.timestamp) + 7 days);
+
+        assertEq(vault.remainingDailyAllowance(owner, agent), 0);
+        (bool ok, AgentPolicyVault.PolicyViolation v) = vault.checkPolicy(owner, agent, target, 1);
+        assertFalse(ok);
+        assertEq(uint8(v), uint8(AgentPolicyVault.PolicyViolation.ExceedsDailyCap));
+
+        // Clean policy error, not an arithmetic panic.
+        vm.prank(agent);
+        vm.expectRevert(abi.encodeWithSelector(AgentPolicyVault.ExceedsDailyCap.selector, 1, 0));
+        vault.agentPay(owner, target, 1);
+
+        // After the window lapses the lowered cap applies normally.
+        vm.warp(START_TS + 1 days);
+        assertEq(vault.remainingDailyAllowance(owner, agent), 150e6);
+        _pay(agent, owner, target, MAX_PER_TX);
+    }
+
     function test_OnlyOwnerManagesOwnAgents() public {
         // A stranger calling revoke/pause only affects their own (empty) scope.
         address stranger = makeAddr("stranger");

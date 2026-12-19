@@ -241,7 +241,9 @@ contract AgentPolicyVault is ReentrancyGuard {
             policy.windowStart = nowTs;
             policy.spentInWindow = 0;
         }
-        uint256 remaining = policy.dailyCap - policy.spentInWindow;
+        // Saturating: the owner may lower dailyCap below spentInWindow
+        // mid-window; the remainder is then zero, never an underflow.
+        uint256 remaining = policy.dailyCap > policy.spentInWindow ? policy.dailyCap - policy.spentInWindow : 0;
         if (amount > remaining) revert ExceedsDailyCap(amount, remaining);
 
         uint256 bal = balances[owner];
@@ -283,7 +285,8 @@ contract AgentPolicyVault is ReentrancyGuard {
         if (!allowedTargets[owner][agent][target]) return (false, PolicyViolation.TargetNotAllowed);
 
         uint256 spent = nowTs >= policy.windowStart + WINDOW ? 0 : policy.spentInWindow;
-        if (amount > policy.dailyCap - spent) return (false, PolicyViolation.ExceedsDailyCap);
+        uint256 remaining = policy.dailyCap > spent ? policy.dailyCap - spent : 0;
+        if (amount > remaining) return (false, PolicyViolation.ExceedsDailyCap);
         if (amount > balances[owner]) return (false, PolicyViolation.InsufficientBalance);
         return (true, PolicyViolation.None);
     }
@@ -294,7 +297,7 @@ contract AgentPolicyVault is ReentrancyGuard {
         AgentPolicy storage policy = policies[owner][agent];
         // forge-lint: disable-next-line(unsafe-typecast)
         if (uint64(block.timestamp) >= policy.windowStart + WINDOW) return policy.dailyCap;
-        return policy.dailyCap - policy.spentInWindow;
+        return policy.dailyCap > policy.spentInWindow ? policy.dailyCap - policy.spentInWindow : 0;
     }
 
     /// @notice Full policy snapshot for a (owner, agent) pair.
